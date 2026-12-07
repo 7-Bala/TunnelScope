@@ -49,18 +49,18 @@ type TrafficValue = {
 }
 
 const MEASURED_POINTS = [
-  "What is scored: the model looks at 2-second slices of the tunnel's packet sizes, timing and direction and guesses the traffic type. It never sees the content, which is encrypted.",
-  "The accuracy score is macro-F1, averaged over the 8 traffic types so a rare type counts as much as a common one. 1.0 is perfect; guessing at random scores about 0.12.",
-  "How it was tested: every setup was recorded several times. The model is trained without one repetition and scored on that one, so it is never scored on data it trained on.",
-  "Result on runs it had not seen: 0.986, from 1,964 two-second windows across 216 sessions (synthetic traffic shapes, real applications, and a second IPsec implementation).",
-  "Different VPN software: trained on strongSwan traffic, it scored 1.000 on Libreswan traffic.",
-  "The warning that matters: a model trained only on synthetic traffic scored 0.461 on real applications. A model is only as good as how closely its training traffic resembles yours.",
-  "Mixed traffic: a second check flags tunnels carrying several kinds of traffic at once. On a lab it had never seen, this check and the confidence rule together kept 14 of 16 mixed sessions from getting a single label; 2 were named after their louder half.",
-  "Lab only: one lab network, no internet delay or packet loss, our own servers. Read these scores as evidence that the method works, not as accuracy in the field.",
+  "What is scored: a SoftVote ensemble (Random Forest and Extra Trees averaged equally) looks at 2-second slices of packet sizes, timing and direction (46 v2 features) across 8 traffic types and needs at least 3 full windows of ESP traffic. It never sees encrypted content.",
+  "The accuracy score is macro-F1, averaged over the 8 traffic types so a rare type counts as much as a common one. 1.0 is perfect; guessing at random scores 0.125.",
+  "Training and gate (DEC-066): trained on ten families of lab and real traffic (63,865 windows, weighted equally by family and class). The abstain gate — top probability at least 0.65, at least 70% window agreement, and a mixed-traffic score below 0.65 — was set on whole families held out of training rather than inside them.",
+  "Unseen lab G (64 single, 16 mixed sessions; never trained on): macro-F1 0.855 ungated (0.631 for the model it replaced), with 20 of 64 single sessions answered and all 20 right (the previous model answered none). On the shipped training files, lab G scored 0.871 ungated with 21 of 64 answered, all right. It answers about one session in three, missing EXP-51's one-in-two bar.",
+  "Held-out families and unseen tools: holding out an entire traffic family averages 0.561 macro-F1, and USBVPN scripted web visits are still not recognised (0.03). On lab F, the shipped model answers 22 of 46 sessions and gets 18 right — a confident wrong answer (4 of 22) is still possible on tools the model has not seen.",
+  "No distance filter (DEC-066): traffic unlike all ten training families is not stopped by nearest-neighbour distance (in_distribution_share is still reported) and relies on model confidence; a model trained only on synthetic traffic scored 0.461 on real applications.",
+  "Mixed traffic: a second check flags tunnels carrying several kinds of traffic at once. On unseen lab G, this check and the confidence rule together kept 14 of 16 mixed sessions from getting a single label; 2 were named after their louder half.",
+  "Lab and recorded-tunnel limits: training mixes lab captures with public VPN datasets (MIT VNAT, USBVPN2022, WireGuard, ipsec-pcap-lab, ashwin02 SIH_2026) rather than live customer links. Read these scores as evidence under those conditions, not guaranteed accuracy on arbitrary unseen networks.",
 ] as const
 
-/** Traffic type (PS c) and attacker exposure, both from the Random Forest the
- *  engine trains on our own lab traffic (EXP-05, EXP-15). */
+/** Traffic type (PS c) and attacker exposure, both from the DEC-066 SoftVote v2
+ *  ensemble (RandomForest + ExtraTrees) trained on ten traffic families (EXP-51). */
 export function AttackerPane({ sa }: { sa: AnalyzedSA }) {
   const [open, setOpen] = useState(false)
   const f = sa.findings.find((x) => x.attribute === "attacker_exposure")
@@ -147,7 +147,7 @@ export function AttackerPane({ sa }: { sa: AnalyzedSA }) {
               ))}
             </ol>
             <p className="mt-3 text-[11.5px] text-faint">
-              Sources: experiments/exp15-traffic-classes-suites-ah and experiments/exp16-real-apps-cross-impl (RESULT.md).
+              Sources: experiments/exp51-rate-invariance/RESULT.md (DEC-066), experiments/exp51-rate-invariance/results/artifact_check.json, and tunnelscope/leakage/attacker.py.
             </p>
           </CollapsibleContent>
         </Collapsible>

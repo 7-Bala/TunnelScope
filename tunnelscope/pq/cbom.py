@@ -164,6 +164,7 @@ def to_cyclonedx(records: list[EvidenceRecord], source: str = "") -> dict:
     internal shape the dashboard and reports read."""
     algos: dict[str, dict] = {}
     protocols = []
+    seen_proto_refs: set[str] = set()
     for rec in records:
         if not _has_traffic(rec):
             continue
@@ -194,7 +195,19 @@ def to_cyclonedx(records: list[EvidenceRecord], source: str = "") -> dict:
                  {"name": "tunnelscope:dst", "value": str(rec.dst)}]
         props += [{"name": "tunnelscope:gap", "value": f"{g['attribute']}: {g['status']}" + (f" - {g['note']}" if g.get("note") else "")}
                   for g in gaps]
-        protocols.append({"type": "cryptographic-asset", "bom-ref": f"crypto/protocol/sa/{rec.key()}",
+        base_ref = f"crypto/protocol/sa/{rec.key()}"
+        if rec.key() == "?_?":
+            if rec.child_spi_out or rec.child_spi_in:
+                base_ref = f"{base_ref}/{rec.child_spi_out or '?'}_{rec.child_spi_in or '?'}"
+            elif rec.src or rec.dst:
+                base_ref = f"{base_ref}/{rec.src or '?'}-{rec.dst or '?'}"
+        proto_ref = base_ref
+        idx = 1
+        while proto_ref in seen_proto_refs or proto_ref in algos:
+            idx += 1
+            proto_ref = f"{base_ref}#{idx}"
+        seen_proto_refs.add(proto_ref)
+        protocols.append({"type": "cryptographic-asset", "bom-ref": proto_ref,
                           "name": f"{'IKEv' + version if version else 'IPsec'} SA {rec.src} -> {rec.dst}",
                           "cryptoProperties": {"assetType": "protocol", "protocolProperties": proto},
                           "properties": props})

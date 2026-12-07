@@ -1,9 +1,9 @@
 import { useMemo, useState } from "react"
-import { ChevronDown } from "lucide-react"
+import { ChevronDown, FileDown } from "lucide-react"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { cn } from "@/lib/utils"
 import { type Gateway, type Finding, postureKind } from "@/lib/fleet"
-import { type AnalyzedSA, type FindingStatus, type VerdictResult, formatValue } from "@/lib/api"
+import { type AnalyzedSA, type FindingStatus, type VerdictResult, downloadPdfReport, formatValue } from "@/lib/api"
 import { AttackerPane, ChangesPane, ExplainedPane } from "@/components/dashboard/TunnelAI"
 import { RiskBadge, ThreatPane } from "@/components/dashboard/ThreatMatrix"
 import { IntelPane } from "@/components/dashboard/IntelPane"
@@ -49,6 +49,8 @@ type Pane = "explained" | "threats" | "vulns" | "attacker" | "changes" | "verdic
 
 function Detail({ sa }: { sa: AnalyzedSA }) {
   const [pane, setPane] = useState<Pane>("explained")
+  const [exporting, setExporting] = useState(false)
+  const [pdfErr, setPdfErr] = useState<string | null>(null)
   const verdicts = [...sa.verdicts].sort((a, b) => RESULT[a.verdict].order - RESULT[b.verdict].order)
   const blind = sa.findings.filter((f) => f.status === "NOT_OBSERVABLE" || f.status === "UNKNOWN")
   const nAnom = sa.anomaly?.anomalies.filter((a) => a.severity !== "informational").length ?? 0
@@ -63,6 +65,23 @@ function Detail({ sa }: { sa: AnalyzedSA }) {
     { key: "blind", label: "Not visible from here", n: blind.length },
   ]
 
+  const exportSingle = async () => {
+    setExporting(true)
+    setPdfErr(null)
+    try {
+      const res = await downloadPdfReport([sa], {
+        filename: sa.source,
+        title: `SA Posture Dossier (${sa.src} to ${sa.dst})`,
+        theme: "editorial",
+      })
+      if (!res.ok) setPdfErr(res.error)
+    } catch {
+      setPdfErr("PDF export failed.")
+    } finally {
+      setExporting(false)
+    }
+  }
+
   return (
     <div className="px-5 pb-5 sm:pl-[76px]">
       <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-2 font-mono text-[11.5px] text-muted-foreground">
@@ -75,7 +94,18 @@ function Detail({ sa }: { sa: AnalyzedSA }) {
         {sa.score_stability === "fragile" && (
           <span className="font-sans text-faint">scores rest on few rules; read the verdicts, not the number</span>
         )}
+        <button
+          type="button"
+          onClick={exportSingle}
+          disabled={exporting}
+          aria-label={exporting ? "Generating... PDF dossier" : `PDF dossier for ${sa.source}`}
+          className="tactile ml-auto inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/70 px-2.5 py-1 font-sans text-[11.5px] font-medium text-foreground/90 transition-colors hover:border-violet/60 hover:text-foreground disabled:opacity-50"
+        >
+          <FileDown className="h-3.5 w-3.5 text-violet" strokeWidth={1.75} />
+          {exporting ? "Generating..." : "PDF dossier"}
+        </button>
       </div>
+      {pdfErr && <p role="status" className="mb-2 text-[12px] text-neg">{pdfErr}</p>}
 
       <div role="tablist" aria-label="Capture detail" className="mb-3 flex flex-wrap gap-1 border-b border-border">
         {panes.map((p) => (
@@ -274,6 +304,8 @@ function Row({ g }: { g: Gateway }) {
 
 export function FleetRegister({ gateways, title = "Fleet register" }: { gateways: Gateway[]; title?: string }) {
   const [filter, setFilter] = useState<(typeof FILTERS)[number]["key"]>("all")
+  const [exporting, setExporting] = useState(false)
+  const [pdfError, setPdfError] = useState<string | null>(null)
 
   const filtered = useMemo(
     () =>
@@ -285,6 +317,30 @@ export function FleetRegister({ gateways, title = "Fleet register" }: { gateways
     [gateways, filter],
   )
 
+  const exportableSas = useMemo(
+    () => filtered.map((g) => g.detail).filter((d): d is AnalyzedSA => Boolean(d)),
+    [filtered],
+  )
+
+  const exportAllPdf = async () => {
+    if (!exportableSas.length) return
+    setExporting(true)
+    setPdfError(null)
+    try {
+      const sourceLabel = exportableSas.length === 1 ? exportableSas[0].source : "tunnelscope-fleet-dossier"
+      const res = await downloadPdfReport(exportableSas, {
+        filename: sourceLabel,
+        title: exportableSas.length === 1 ? "Security Assessment & Posture Dossier" : `Fleet Assessment Dossier (${exportableSas.length} SAs)`,
+        theme: "editorial",
+      })
+      if (!res.ok) setPdfError(res.error)
+    } catch {
+      setPdfError("PDF export failed.")
+    } finally {
+      setExporting(false)
+    }
+  }
+
   return (
     <section className="glass overflow-hidden rounded-2xl">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
@@ -294,21 +350,46 @@ export function FleetRegister({ gateways, title = "Fleet register" }: { gateways
             {filtered.length} of {gateways.length} security associations
           </p>
         </div>
-        <div className="flex flex-wrap gap-1.5">
-          {FILTERS.map((f) => (
-            <button
-              key={f.key}
-              onClick={() => setFilter(f.key)}
-              className={cn(
-                "rounded-full px-3 py-1.5 text-[12px] font-medium transition-colors",
-                filter === f.key ? "bg-violet text-primary-foreground" : "text-muted-foreground hover:bg-secondary hover:text-foreground",
-              )}
-            >
-              {f.label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap gap-1.5">
+            {FILTERS.map((f) => (
+              <button
+                key={f.key}
+                type="button"
+                onClick={() => {
+                  setFilter(f.key)
+                  setPdfError(null)
+                }}
+                className={cn(
+                  "rounded-full px-3 py-1.5 text-[12px] font-medium transition-colors",
+                  filter === f.key ? "bg-violet text-primary-foreground" : "text-muted-foreground hover:bg-secondary hover:text-foreground",
+                )}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+          {exportableSas.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={exportAllPdf}
+                disabled={exporting}
+                aria-label={exporting ? "Exporting... PDF" : "Export PDF for analysed captures"}
+                className="tactile inline-flex items-center gap-1.5 rounded-lg border border-violet/45 bg-violet-bg px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:border-violet hover:bg-violet hover:text-primary-foreground disabled:opacity-50"
+              >
+                <FileDown className="h-3.5 w-3.5" strokeWidth={1.75} />
+                {exporting ? "Exporting..." : "Export PDF"}
+              </button>
+            </div>
+          )}
         </div>
       </div>
+      {pdfError && (
+        <div role="status" className="border-b border-neg/30 bg-neg-bg px-5 py-2 text-[12px] text-neg">
+          {pdfError}
+        </div>
+      )}
       <div>
         {filtered.map((g) => (
           <Row key={g.id} g={g} />

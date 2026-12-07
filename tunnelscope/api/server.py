@@ -23,8 +23,10 @@ describes for role D (SIEM polling) — that's a different, still-open item
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -44,6 +46,7 @@ from ..report.labels import label
 from ..risk.risk import assess_risk
 
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB: generous for a capture, not for a DoS
+MAX_PDF_SAS = 200
 # Public demo (the Railway deployment, owner 2026-09-28): set only by the deployment, never by a flag a user can pass.
 # The server then listens on all interfaces (the platform's proxy in front), and everything that changes a system
 # is refused: fixes (lab or gateway), drafting, live capture, site views, anomaly history. Uploads are smaller and
@@ -193,6 +196,34 @@ def _sniff(head: bytes) -> str | None:
     return None
 
 
+def _validate_json_sa(sa: object) -> str | None:
+    if not isinstance(sa, dict) or "record" in sa:
+        return "each item in 'sas' must be a serialized SA object without 'record'"
+    for key in ("risk", "scores", "anomaly", "known_vulnerabilities"):
+        val = sa.get(key)
+        if val is not None and not isinstance(val, dict):
+            return f"invalid '{key}' in SA item: expected object"
+    for key in ("verdicts", "findings", "fails", "gaps"):
+        val = sa.get(key)
+        if val is not None and (not isinstance(val, list) or not all(isinstance(item, dict) for item in val)):
+            return f"invalid '{key}' in SA item: expected list of objects"
+    return None
+
+
+@contextlib.contextmanager
+def _temp_pcap(data: bytes):
+    """Write uploaded capture bytes to a private temp file and remove it on exit."""
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=_TMP_PREFIX, suffix=".pcap")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        yield tmp_path
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
 _LOCAL_MODEL: list[bool] = []
 
 
@@ -278,6 +309,7 @@ def request_is_local(headers) -> bool:
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "TunnelScope/0.2"
+    timeout = 30
 
     def _refuse_foreign(self) -> bool:
         if request_is_local(self.headers):
@@ -294,10 +326,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _bytes(self, status: int, body: bytes, ctype: str) -> None:
+    def _bytes(self, status: int, body: bytes, ctype: str, extra_headers: dict[str, str] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -594,7 +628,116 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._upload(url)
 
+    def _content_length(self) -> int:
+        try:
+            return int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return 0
+
+    def _read_pcap_body(self, name: str) -> bytes | None:
+        length = self._content_length()
+        if length <= 0:
+            self._json(400, {"ok": False, "filename": name, "error": "The file is empty."})
+            return None
+        limit = DEMO_MAX_UPLOAD_BYTES if public_demo() else MAX_UPLOAD_BYTES
+        if length > limit:
+            self._json(413, {"ok": False, "filename": name,
+                              "error": f"File is larger than the {limit // (1024 * 1024)} MB limit."})
+            return None
+        data = self.rfile.read(length)
+        if _sniff(data[:8]) is None:
+            self._json(400, {"ok": False, "filename": name,
+                              "error": "Not a pcap or pcapng capture (bad magic bytes). Nothing was parsed."})
+            return None
+        return data
+
+    def _report_pdf(self, url) -> None:
+        """Render a Swiss-editorial PDF from either analyzed JSON (`sas`) or an uploaded pcap."""
+        from ..errors import DependencyError, InputError
+        from ..report.pdf import VALID_LEVELS, VALID_THEMES, render_pdf_from_analysis
+
+        q = parse_qs(url.query)
+        level = (q.get("level") or ["both"])[0]
+        theme = (q.get("theme") or ["editorial"])[0]
+        name = os.path.basename((q.get("name") or ["tunnelscope-report.pcap"])[0]) or "tunnelscope-report.pcap"
+        if level not in VALID_LEVELS:
+            self._json(400, {"ok": False, "error": f"invalid level {level!r}"})
+            return
+        if theme not in VALID_THEMES:
+            self._json(400, {"ok": False, "error": f"invalid theme {theme!r}"})
+            return
+
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        pdf_bytes: bytes
+        disp_name = name
+        if ctype == "application/json":
+            length = self._content_length()
+            if length <= 0:
+                self._json(400, {"ok": False, "error": "empty body"})
+                return
+            if length > 5 * 1024 * 1024:
+                self._json(413, {"ok": False, "error": "JSON payload larger than 5 MB"})
+                return
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                self._json(400, {"ok": False, "error": "invalid json"})
+                return
+            if not isinstance(body, dict) or not isinstance(body.get("sas"), list):
+                self._json(400, {"ok": False, "error": "body must be an object with a 'sas' list"})
+                return
+            if len(body["sas"]) > MAX_PDF_SAS:
+                self._json(413, {"ok": False, "error": f"too many security associations (max {MAX_PDF_SAS})"})
+                return
+            for sa in body["sas"]:
+                err = _validate_json_sa(sa)
+                if err is not None:
+                    self._json(400, {"ok": False, "error": err})
+                    return
+            src_name = body.get("filename") if isinstance(body.get("filename"), str) and body.get("filename") else name
+            disp_name = src_name
+            title = body.get("title") if isinstance(body.get("title"), str) and body.get("title") else None
+            try:
+                pdf_bytes = render_pdf_from_analysis(body, level=level, theme=theme, source=src_name, title=title)
+            except (ValueError, TypeError, KeyError) as e:
+                self._json(400, {"ok": False, "error": str(e)})
+                return
+            except Exception as e:
+                sys.stderr.write(f"[tunnelscope serve] pdf error on {src_name}: {type(e).__name__}: {e}\n")
+                self._json(500, {"ok": False, "error": f"PDF rendering failed ({type(e).__name__})."})
+                return
+        else:
+            data = self._read_pcap_body(name)
+            if data is None:
+                return
+            try:
+                with _temp_pcap(data) as tmp_path:
+                    a = analyze(tmp_path)
+                    pdf_bytes = render_pdf_from_analysis(a, level=level, theme=theme, source=name)
+            except InputError as e:
+                sys.stderr.write(f"[tunnelscope serve] pdf error on {name}: {type(e).__name__}: {e}\n")
+                self._json(400, {"ok": False, "filename": name, "error": f"PDF rendering failed ({type(e).__name__}): {e}"})
+                return
+            except DependencyError as e:
+                sys.stderr.write(f"[tunnelscope serve] pdf error on {name}: {type(e).__name__}: {e}\n")
+                self._json(503, {"ok": False, "filename": name, "error": f"PDF rendering unavailable ({type(e).__name__}): {e}"})
+                return
+            except Exception as e:
+                sys.stderr.write(f"[tunnelscope serve] pdf error on {name}: {type(e).__name__}: {e}\n")
+                self._json(500, {"ok": False, "filename": name, "error": f"PDF rendering failed ({type(e).__name__})."})
+                return
+
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(disp_name).stem).strip("-") or "tunnelscope"
+        out_name = f"{stem}-tunnelscope.pdf"
+        self._bytes(200, pdf_bytes, "application/pdf", {
+            "Content-Disposition": f'attachment; filename="{out_name}"',
+            "Cache-Control": "no-store",
+        })
+
     def _upload(self, url) -> None:
+        if url.path == "/api/report/pdf":
+            self._report_pdf(url)
+            return
         if url.path in ("/api/remediate/terms/accept", "/api/remediate/terms/withdraw"):
             self._remediate_terms("accept" if url.path.endswith("accept") else "withdraw")
             return
@@ -615,42 +758,25 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         name = os.path.basename((parse_qs(url.query).get("name") or ["upload.pcap"])[0]) or "upload.pcap"
+        data = self._read_pcap_body(name)
+        if data is None:
+            return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            length = 0
-        if length <= 0:
-            self._json(400, {"ok": False, "filename": name, "error": "The file is empty."})
-            return
-        limit = DEMO_MAX_UPLOAD_BYTES if public_demo() else MAX_UPLOAD_BYTES
-        if length > limit:
-            self._json(413, {"ok": False, "filename": name,
-                              "error": f"File is larger than the {limit // (1024*1024)} MB limit."})
-            return
-        data = self.rfile.read(length)
-        if _sniff(data[:8]) is None:
-            self._json(400, {"ok": False, "filename": name,
-                              "error": "Not a pcap or pcapng capture (bad magic bytes). Nothing was parsed."})
-            return
-
-        tmp_path = None
-        try:
-            fd, tmp_path = tempfile.mkstemp(prefix=_TMP_PREFIX, suffix=".pcap")
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-            t0 = time.monotonic()
-            a = analyze(tmp_path)
-            print(f"[tunnelscope serve] analysed {name}: {length} bytes, {len(a['sas'])} SA(s), "
-                  f"{time.monotonic() - t0:.2f}s", file=sys.stderr, flush=True)
-            anomalies = None
-            if HISTORY_DIR and url.path == "/api/analyze" and not public_demo():
-                with _HISTORY_LOCK:
-                    anomalies = observe(History(HISTORY_DIR), a["sas"], name)
-            if url.path == "/api/analyze":
-                self._json(200, analysis_json(a, name, anomalies))
-            else:
-                self._json(200, {"ok": True, "filename": name, "n_sas": len(a["sas"]),
-                                  "html": render_sas_html(a)})
+            with _temp_pcap(data) as tmp_path:
+                t0 = time.monotonic()
+                a = analyze(tmp_path)
+                print(f"[tunnelscope serve] analysed {name}: {len(data)} bytes, {len(a['sas'])} SA(s), "
+                      f"{time.monotonic() - t0:.2f}s", file=sys.stderr, flush=True)
+                anomalies = None
+                if HISTORY_DIR and url.path == "/api/analyze" and not public_demo():
+                    with _HISTORY_LOCK:
+                        anomalies = observe(History(HISTORY_DIR), a["sas"], name)
+                if url.path == "/api/analyze":
+                    payload = analysis_json(a, name, anomalies)
+                else:
+                    payload = {"ok": True, "filename": name, "n_sas": len(a["sas"]),
+                               "html": render_sas_html(a)}
+            self._json(200, payload)
         except Exception as e:  # a bad-but-magic-matching file must not crash the server
             print(f"[tunnelscope serve] {name}: {type(e).__name__}: {e}", file=sys.stderr)
             # Only an input/dependency error is the capture's fault; anything else is a fault in TunnelScope and
@@ -660,9 +786,6 @@ class _Handler(BaseHTTPRequestHandler):
                    else f"TunnelScope hit an internal error analysing this capture ({type(e).__name__}); "
                         "the capture itself may be fine.")
             self._json(200, {"ok": False, "filename": name, "error": msg})
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                os.unlink(tmp_path)
 
     def log_message(self, fmt, *args):  # keep stderr access logging, just tag it
         # http.server logs a malformed request line BEFORE it sets self.path

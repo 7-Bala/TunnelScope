@@ -96,6 +96,30 @@ def sign_ledger(ledger: dict, key: bytes) -> dict:
     return {**ledger, "signature": {"alg": SIG_ALG, "value": _mac(ledger, key)}}
 
 
+def _baselines_for_ledger(data: dict) -> list[dict]:
+    """Reconstruct baselines matching the profiles recorded in entry 0 (default baselines + any opted-in profiles)."""
+    from itertools import permutations
+    from ..assess.engine import available_profiles, load_baselines
+    recorded = data.get("baselines")
+    if not isinstance(recorded, list) or not all(isinstance(x, str) for x in recorded):
+        return load_baselines()
+    wanted = set(recorded)
+    profile_baselines = {
+        prof: load_baselines(profiles=[prof])[-1]["baseline"]
+        for prof in available_profiles()
+    }
+    matched_profiles = [prof for prof, bname in profile_baselines.items() if bname in wanted]
+    if not matched_profiles:
+        return load_baselines()
+    target_hash = data.get("rules_sha256")
+    if target_hash and 1 < len(matched_profiles) <= 4:
+        for order in permutations(matched_profiles):
+            cand = load_baselines(profiles=list(order))
+            if hashlib.sha256(_canon(cand).encode()).hexdigest() == target_hash:
+                return cand
+    return load_baselines(profiles=matched_profiles)
+
+
 def verify_ledger(ledger: dict, pcap: str | None = None, reanalyse: bool = False, key: bytes | None = None) -> dict:
     """Check every hash and link. With `pcap`, also check the capture is the one entry 0 binds. With `reanalyse`, also
     re-run the analysis and require the same head (same capture, same version, same rules => same ledger)."""
@@ -134,7 +158,9 @@ def verify_ledger(ledger: dict, pcap: str | None = None, reanalyse: bool = False
     if pcap is not None:
         if _sha256_file(pcap) != entries[0]["data"].get("pcap_sha256"):
             return bad(0, "this capture is not the one the ledger was made from (SHA-256 differs)")
-        if reanalyse and build_ledger(pcap)["head"] != ledger["head"]:
-            return bad(None, "re-analysing the capture gives a different ledger (different tool version or rules, "
-                             "or the ledger was rebuilt from altered results)")
+        if reanalyse:
+            re_baselines = _baselines_for_ledger(entries[0]["data"])
+            if build_ledger(pcap, baselines=re_baselines)["head"] != ledger["head"]:
+                return bad(None, "re-analysing the capture gives a different ledger (different tool version or rules, "
+                                 "or the ledger was rebuilt from altered results)")
     return {"ok": True, "first_bad": None, "reason": "", "count": len(entries), "head": prev}

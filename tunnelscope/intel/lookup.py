@@ -10,8 +10,11 @@ Only product names leave the machine; never a capture, an address or a configura
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -31,49 +34,92 @@ def _path(key: str) -> Path:
     return cache_dir() / (re.sub(r"[^a-z0-9_.-]+", "_", key.lower()) + ".json")
 
 
-# Per-call network timeout (seconds). CLI lookups keep the long default; the automatic lookup on every analysis
-# (DEC-045) passes a short one so a slow source never holds an analysis up.
-_TIMEOUT = [60.0]
+# Default per-call network timeout (seconds). CLI lookups keep the long default; the automatic lookup on every
+# analysis (DEC-045) passes a short one so a slow source never holds an analysis up.
+DEFAULT_TIMEOUT_S = 60.0
 # After a failed fetch, the same source is not retried for RETRY_AFTER_S (served stale/unavailable meanwhile), so a
 # source that is down costs one timeout, not one per analysis.
 RETRY_AFTER_S = 300
 _FAILED: dict[str, float] = {}
+_FAILED_LOCK = threading.Lock()
+
+
+def _read_cache(path: Path) -> dict | None:
+    """Read and validate a cached JSON file; return None if missing or corrupt."""
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("data"), (dict, list)):
+        return None
+    ft = loaded.get("fetched_at")
+    if isinstance(ft, bool) or not isinstance(ft, (int, float)) or not math.isfinite(ft):
+        return None
+    return loaded
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write text atomically via a same-directory temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _cached(key: str, fetch):
     """-> (data, status, fetched_at, reason). Fresh cache wins; else fetch if the network is on; else stale cache."""
     p = _path(key)
-    old = json.loads(p.read_text()) if p.is_file() else None
-    if old and time.time() - old["fetched_at"] < TTL_S:
+    old = _read_cache(p)
+    if old is not None and time.time() - old["fetched_at"] < TTL_S:
         return old["data"], "cached", old["fetched_at"], None
-    recent = _FAILED.get(key)
-    if recent and time.time() - recent < RETRY_AFTER_S and net.network_enabled():
+    with _FAILED_LOCK:
+        recent = _FAILED.get(key)
+    if recent is not None and time.time() - recent < RETRY_AFTER_S and net.network_enabled():
         why = f"the last attempt failed {time.time() - recent:.0f} s ago; retrying after {RETRY_AFTER_S} s"
-        return ((old["data"], "stale-error", old["fetched_at"], why) if old else (None, "unavailable", None, why))
+        return ((old["data"], "stale-error", old["fetched_at"], why) if old is not None else (None, "unavailable", None, why))
     try:
         if not net.network_enabled():         # decided here, not left to the network layer to refuse
             raise net.NetworkDisabled(f"network is off ({net.ENV}=on fetches fresh data)")
         data = fetch()
     except net.NetworkDisabled as e:
-        return ((old["data"], "stale-offline", old["fetched_at"], str(e)) if old else (None, "unavailable", None, str(e)))
+        return ((old["data"], "stale-offline", old["fetched_at"], str(e)) if old is not None else (None, "unavailable", None, str(e)))
     except (net.HttpError, OSError, ValueError) as e:
-        _FAILED[key] = time.time()
+        with _FAILED_LOCK:
+            _FAILED[key] = time.time()
         reason = f"{type(e).__name__}: {e}"[:200]
-        return ((old["data"], "stale-error", old["fetched_at"], reason) if old else (None, "unavailable", None, reason))
-    _FAILED.pop(key, None)
-    p.parent.mkdir(parents=True, exist_ok=True)
+        return ((old["data"], "stale-error", old["fetched_at"], reason) if old is not None else (None, "unavailable", None, reason))
+    with _FAILED_LOCK:
+        _FAILED.pop(key, None)
     now = time.time()
-    p.write_text(json.dumps({"fetched_at": now, "key": key, "data": data}))
+    _atomic_write_text(p, json.dumps({"fetched_at": now, "key": key, "data": data}))
     return data, "fresh", now, None
 
 
-def _nvd(keyword: str):
+def _nvd(keyword: str, timeout: float = DEFAULT_TIMEOUT_S):
     items, start = [], 0
     key = os.environ.get(SOURCES["nvd"]["key_env"])
     headers = {SOURCES["nvd"]["key_header"]: key} if key else {}
     while True:
         q = urllib.parse.urlencode({"keywordSearch": keyword, "resultsPerPage": 2000, "startIndex": start})
-        d = net.http_json(f"{SOURCES['nvd']['api']}?{q}", headers=headers, timeout=_TIMEOUT[0])
+        d = net.http_json(f"{SOURCES['nvd']['api']}?{q}", headers=headers, timeout=timeout)
         for v in d.get("vulnerabilities", []):
             c = v["cve"]
             desc = next((x["value"] for x in c.get("descriptions", []) if x.get("lang") == "en"), "")
@@ -91,11 +137,11 @@ def _nvd(keyword: str):
         time.sleep(1 if key else 6)          # stay inside NVD's documented rate limit
 
 
-def _euvd(vendor: str):
+def _euvd(vendor: str, timeout: float = DEFAULT_TIMEOUT_S):
     items, page = [], 0
     while True:
         q = urllib.parse.urlencode({"vendor": vendor, "size": 100, "page": page})
-        d = net.http_json(f"{SOURCES['euvd']['api']}/search?{q}", timeout=_TIMEOUT[0])
+        d = net.http_json(f"{SOURCES['euvd']['api']}/search?{q}", timeout=timeout)
         for it in d.get("items", []):
             cves = [a for a in (it.get("aliases") or "").split() if a.startswith("CVE-")]
             items.append({"euvd_id": it.get("id"), "cves": cves, "epss": it.get("epss"),
@@ -105,8 +151,8 @@ def _euvd(vendor: str):
             return items
 
 
-def _kev():
-    d = net.http_json(SOURCES["cisa_kev"]["api"], timeout=_TIMEOUT[0])
+def _kev(timeout: float = DEFAULT_TIMEOUT_S):
+    d = net.http_json(SOURCES["cisa_kev"]["api"], timeout=timeout)
     return [{"cve": v["cveID"], "vendor": v["vendorProject"], "product": v["product"], "added": v.get("dateAdded"),
              "due": v.get("dueDate"), "ransomware": v.get("knownRansomwareCampaignUse"), "name": v.get("vulnerabilityName")}
             for v in d.get("vulnerabilities", [])]
@@ -114,13 +160,13 @@ def _kev():
 
 def lookup(implementation: str, timeout: float | None = None) -> dict:
     """Known vulnerabilities for one fingerprinted implementation, merged by CVE across NVD, EUVD and CISA KEV."""
-    _TIMEOUT[0] = timeout or 60.0
+    eff_timeout = DEFAULT_TIMEOUT_S if timeout is None else timeout
     prod = PRODUCTS.get(implementation)
     if not prod:
         return {"implementation": implementation, "cves": [], "sources": {},
                 "note": "no product mapping for this implementation"}
     status, cves = {}, {}
-    nvd, st, at, why = _cached(f"nvd2-{prod['nvd_keyword']}", lambda: _nvd(prod["nvd_keyword"]))
+    nvd, st, at, why = _cached(f"nvd2-{prod['nvd_keyword']}", lambda: _nvd(prod["nvd_keyword"], timeout=eff_timeout))
     status["nvd"] = {"status": st, "fetched_at": at, "reason": why}
     for it in nvd or []:
         cpe = any(prod["cpe"] in c for c in it.get("cpes", []))
@@ -129,7 +175,7 @@ def lookup(implementation: str, timeout: float | None = None) -> dict:
                           # "cpe": NVD lists this product as vulnerable; "keyword": only the text mentions it (e.g. a
                           # management tool FOR strongSwan), weaker
                           "match": "cpe" if cpe else "keyword"}
-    euvd, st, at, why = _cached(f"euvd-{prod['euvd_vendor']}", lambda: _euvd(prod["euvd_vendor"]))
+    euvd, st, at, why = _cached(f"euvd-{prod['euvd_vendor']}", lambda: _euvd(prod["euvd_vendor"], timeout=eff_timeout))
     status["euvd"] = {"status": st, "fetched_at": at, "reason": why}
     for it in euvd or []:
         for cid in it["cves"]:
@@ -139,7 +185,7 @@ def lookup(implementation: str, timeout: float | None = None) -> dict:
             e["epss"], e["euvd_id"] = it["epss"], it["euvd_id"]
             if "euvd" not in e["sources"]:
                 e["sources"].append("euvd")
-    kev, st, at, why = _cached("cisa-kev", _kev)
+    kev, st, at, why = _cached("cisa-kev", lambda: _kev(timeout=eff_timeout))
     status["cisa_kev"] = {"status": st, "fetched_at": at, "reason": why}
     vendor, product = prod["kev"]
     for k in kev or []:
@@ -181,7 +227,7 @@ def bundle(out_dir: str) -> dict:
                 "report": report,
                 "warning": "Sources with redistributable=false may be used on the machine that fetched them; check "
                            "their terms before giving this bundle to anyone else."}
-    Path(out_dir, "MANIFEST.json").write_text(json.dumps(manifest, indent=1))
+    _atomic_write_text(Path(out_dir, "MANIFEST.json"), json.dumps(manifest, indent=1))
     return manifest
 
 

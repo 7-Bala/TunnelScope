@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import statistics
 import time
 from collections import Counter
@@ -51,15 +52,35 @@ CRYPTO = ("ike_version", "ike_encr", "ike_integ", "ike_dh_group", "pq")
 NUMERIC = ("esp_rate", "esp_mean_len", "size_bits", "timing_bits")
 
 
+_AEAD_TAG_ONLY = re.compile(r"^AES-(?:GCM|CCM)-(?:8|12|16)$")
+
+
 def _encr_bits(v) -> int | None:
+    """Explicit key strength in bits when known from the cipher name, or None."""
     if not isinstance(v, str):
         return None
     if v.startswith("NULL"):
         return 0
+    if v.startswith("DES"):
+        return 56
     if v.startswith("3DES"):
         return 112
+    if v.startswith("ChaCha20"):
+        return 256
+    if v.startswith("encr-") or _AEAD_TAG_ONLY.match(v):
+        return None
     tail = v.rsplit("-", 1)[-1]
     return int(tail) if tail.isdigit() else None
+
+
+def _strength_bounds(attr: str, v) -> tuple[int, int] | None:
+    """Inclusive security-strength range in bits when exact bits are unstated (e.g. AES-GCM-16 is 128..256)."""
+    s = _strength(attr, v)
+    if s is not None:
+        return (s, s)
+    if attr == "ike_encr" and isinstance(v, str) and v.startswith("AES"):
+        return (128, 256)
+    return None
 
 
 def _strength(attr: str, v):
@@ -140,7 +161,11 @@ def _mode(values):
 
 
 def _vector(p: dict) -> list[float]:
-    return [float(_strength(a, p.get(a)) or 0) for a in CRYPTO] + \
+    def _strength_mid(attr: str) -> float:
+        b = _strength_bounds(attr, p.get(attr))
+        return (b[0] + b[1]) / 2.0 if b else 0.0
+
+    return [_strength_mid(a) for a in CRYPTO] + \
            [float(p.get(k) or 0) for k in NUMERIC] + [float(len(p.get("fails") or []))]
 
 
@@ -151,13 +176,13 @@ def _posture_layer(cur: dict, past: list[dict]) -> list[dict]:
         now = cur.get(attr)
         if usual is None or now is None or now == usual:
             continue
-        s0, s1 = _strength(attr, usual), _strength(attr, now)
+        b0, b1 = _strength_bounds(attr, usual), _strength_bounds(attr, now)
         name = attr.replace("ike_", "").replace("_", " ")
-        if s0 is not None and s1 is not None and s1 < s0:
+        if b0 is not None and b1 is not None and b1[1] < b0[0]:
             out.append({"layer": "posture", "kind": "downgrade", "severity": "high", "attribute": attr,
                         "usual": usual, "now": now,
                         "message": f"{name} downgraded: usually {usual}, now {now}"})
-        elif s0 is not None and s1 is not None and s1 > s0:
+        elif b0 is not None and b1 is not None and b1[0] > b0[1]:
             out.append({"layer": "posture", "kind": "upgrade", "severity": "informational", "attribute": attr,
                         "usual": usual, "now": now, "message": f"{name} strengthened: usually {usual}, now {now}"})
         else:
