@@ -46,6 +46,15 @@ def capture_command(dumpcap: str, interface: str, out: str, window: int, headers
 EXTS = (".pcap", ".pcapng")
 
 
+def _file_stat_info(path: Path) -> tuple[float, tuple[str, int, int]] | None:
+    """Return (mtime, (name, st_size, st_mtime_ns)) for a file, or None if vanished/unreadable."""
+    try:
+        st = path.stat()
+        return st.st_mtime, (path.name, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
 class LiveMonitor:
     def __init__(self, interface: str | None = None, follow: str | None = None, window: int = 30,
                  history: str | None = None, keep: bool = False, max_windows: int = 50, workdir: str | None = None,
@@ -58,7 +67,8 @@ class LiveMonitor:
         self.dir = Path(follow or workdir or Path.home() / ".tunnelscope-live")
         self.windows: collections.deque = collections.deque(maxlen=max_windows)
         self.errors: collections.deque = collections.deque(maxlen=20)
-        self.done: set[str] = set()
+        self._done_max = max(256, int(max_windows or 50) * 10)
+        self.done: collections.OrderedDict[tuple[str, int, int], None] = collections.OrderedDict()
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
         self.started = time.time()
@@ -96,21 +106,33 @@ class LiveMonitor:
         self._stop.set()
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=2)
 
     # ---------------------------------------------------------------- windows
     def ready_files(self) -> list[Path]:
         # A capture process (dumpcap's ring buffer, a sensor's rotation) can remove a file between the listing and
         # the stat; an unhandled error here used to end the monitor thread for good, with /api/live still "enabled".
-        seen = []
+        candidates = []
+        present: set[tuple[str, int, int]] = set()
         try:
             for p in self.dir.iterdir():
-                if p.suffix in EXTS and p.name not in self.done:
-                    try:
-                        seen.append((p.stat().st_mtime, p.name, p))
-                    except OSError:
+                if p.suffix in EXTS:
+                    info = _file_stat_info(p)
+                    if info is None:
                         continue
+                    mtime, ident = info
+                    present.add(ident)
+                    candidates.append((mtime, p.name, p, ident))
         except OSError:
             return []
+        with self.lock:
+            for k in [k for k in self.done if k not in present]:
+                del self.done[k]
+            seen = [(mtime, name, p) for mtime, name, p, ident in candidates if ident not in self.done]
         seen.sort(key=lambda x: (x[0], x[1]))
         if not seen:
             return []
@@ -123,11 +145,10 @@ class LiveMonitor:
         from ..report.report import analyze
         from ..anomaly.anomaly import History, observe
         t0 = time.time()
-        try:
-            at = path.stat().st_mtime
-        except OSError:
-            at = time.time()
+        info = _file_stat_info(path)
+        at, ident = info if info is not None else (t0, None)
         row = {"file": path.name, "at": at, "ok": True}
+        failed = False
         try:
             a = analyze(str(path))
             anomalies = observe(History(self.history), a["sas"], f"live:{path.name}") if self.history else None
@@ -141,15 +162,21 @@ class LiveMonitor:
             j = analysis_json(a, path.name, anomalies)
             row.update(n_sas=j["n_sas"], sas=j["sas"], seconds=round(time.time() - t0, 2))
         except Exception as e:           # one bad window must not stop the monitor
+            failed = True
             row.update(ok=False, error=f"{type(e).__name__}: {e}"[:300])
-            self.errors.append(row)
-        self.done.add(path.name)
         if not self.keep:
             try:
                 path.unlink()
             except OSError:
                 pass
         with self.lock:
+            if failed:
+                self.errors.append(row)
+            if ident is not None:
+                self.done[ident] = None
+                self.done.move_to_end(ident)
+                while len(self.done) > self._done_max:
+                    self.done.popitem(last=False)
             self.windows.append(row)
         return row
 
@@ -170,8 +197,9 @@ class LiveMonitor:
     def status(self) -> dict:
         with self.lock:
             ws = list(self.windows)
+            errs = list(self.errors)[-5:]
         last = ws[-1]["at"] if ws else None
         return {"enabled": True, "source": f"interface {self.interface}" if self.interface else f"folder {self.dir}",
                 "window_s": self.window, "started": self.started, "windows": ws[::-1],
-                "last_at": last, "errors": list(self.errors)[-5:],
+                "last_at": last, "errors": errs,
                 "capturing": bool(self.proc and self.proc.poll() is None) if self.interface else None}

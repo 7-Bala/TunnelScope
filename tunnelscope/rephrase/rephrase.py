@@ -112,7 +112,13 @@ CIPHER_ALGORITHM_TOKENS = {
 }
 
 _RULE_ID_REGEX = re.compile(
-    r"(?<![\w-])(?:V-\d+|RFC\d+(?:-[A-Z0-9]+)+|CVE-\d+-\d+|DST-PQ(?:-[A-Z0-9]+)+|DPDP-R\d+-\d+[a-z]?|CERTIN-GE-\d+(?:\.\d+)*)(?![\w-])"
+    r"(?<![\w-])(?:"
+    r"V-\d+"
+    r"|(?:RFC\d+|CVE-WATCH|DST-PQ|CNSA2|NIST77|NSA)(?:-[A-Z0-9]+)+"
+    r"|CVE-\d+-\d+"
+    r"|DPDP-R\d+-\d+[a-z]?"
+    r"|CERTIN-GE-\d+(?:\.\d+)*"
+    r")(?![\w-])"
 )
 _IPV4_PAT = r"\b(?:\d{1,3}\.){3}\d{1,3}\b"
 _IPV6_PAT = (
@@ -161,11 +167,14 @@ def _fact_tokens(text: str) -> list[str]:
 
     # 2. IP addresses (IPv4 & IPv6 atomic entity extraction, per build/10-LOCAL-AI-RUNTIME.md)
     for m in _IP_REGEX.finditer(text):
+        start, end = m.start(), m.end()
+        if any(max(s, start) < min(e, end) for s, e in occupied_spans):
+            continue
         ip_str = m.group(0)
         try:
             ipaddress.ip_address(ip_str)
             tokens.append(ip_str)
-            occupied_spans.append((m.start(), m.end()))
+            occupied_spans.append((start, end))
         except ValueError:
             pass
 

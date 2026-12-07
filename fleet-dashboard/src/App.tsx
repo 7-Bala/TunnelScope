@@ -71,31 +71,41 @@ function App() {
     const next = queue.find((q) => q.status === "queued")
     if (!next) return
     working.current = true
-    setQueue((q) => q.map((x) => (x.key === next.key ? { ...x, status: "analysing" } : x)))
     ;(async () => {
       let patch: Partial<QueueItem>
-      let landed: Gateway[] = []
-      if (!(await looksLikeCapture(next.file))) {
-        patch = { status: "error", error: "Not a pcap or pcapng capture, so it was not sent to the engine." }
-      } else {
-        const res = await analyzeCapture(next.file)
-        if (res.ok) {
-          landed = res.sas.map((sa, i) => toGateway(sa, i, res.sas.length))
-          setResults((r) => ({ ...r, [next.key]: landed }))
-          setEngine("online")
-          setLastAnalysed(new Date())
-          const high = landed.reduce((n, g) => n + g.fails.filter((f) => f.severity === "high").length, 0)
-          patch = res.sas.length
-            ? { status: "done", nSas: res.sas.length, high }
-            : { status: "error", error: "No IKE or ESP traffic found in this capture." }
+      let flashKind: TunnelState = "error"
+      try {
+        // Yield a microtask so setQueue does not run synchronously inside the effect commit.
+        await Promise.resolve()
+        setQueue((q) => q.map((x) => (x.key === next.key ? { ...x, status: "analysing" } : x)))
+        let landed: Gateway[] = []
+        if (!(await looksLikeCapture(next.file))) {
+          patch = { status: "error", error: "Not a pcap or pcapng capture, so it was not sent to the engine." }
         } else {
-          if (res.error === ENGINE_OFFLINE) setEngine("offline")
-          patch = { status: "error", error: res.error }
+          const res = await analyzeCapture(next.file)
+          if (res.ok) {
+            landed = res.sas.map((sa, i) => toGateway(sa, i, res.sas.length))
+            const high = landed.reduce((n, g) => n + g.fails.filter((f) => f.severity === "high").length, 0)
+            patch = res.sas.length
+              ? { status: "done", nSas: res.sas.length, high }
+              : { status: "error", error: "No IKE or ESP traffic found in this capture." }
+            flashKind = patch.status === "done" ? worstKind(landed) : "error"
+            setResults((r) => ({ ...r, [next.key]: landed }))
+            setEngine("online")
+            setLastAnalysed(new Date())
+          } else {
+            if (res.error === ENGINE_OFFLINE) setEngine("offline")
+            patch = { status: "error", error: res.error }
+          }
         }
+      } catch (err) {
+        patch = { status: "error", error: err instanceof Error ? err.message : "Capture analysis failed." }
+        flashKind = "error"
+      } finally {
+        working.current = false
       }
       setQueue((q) => q.map((x) => (x.key === next.key ? { ...x, ...patch } : x)))
-      setFlash(patch.status === "done" ? worstKind(landed) : "error")
-      working.current = false
+      setFlash(flashKind)
     })()
   }, [queue])
 

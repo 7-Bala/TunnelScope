@@ -639,3 +639,56 @@ export async function intelLookup(implementation: string): Promise<IntelResult |
     return null
   }
 }
+
+export type PdfTheme = "editorial"
+export type PdfLevel = "exec" | "tech" | "both"
+
+export async function downloadPdfReport(
+  sas: AnalyzedSA[],
+  opts: { filename?: string; title?: string; level?: PdfLevel; theme?: PdfTheme } = {},
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const filename = opts.filename || (sas[0]?.source ?? "tunnelscope-report")
+  const level = opts.level ?? "both"
+  const theme = opts.theme ?? "editorial"
+  const qs = `name=${encodeURIComponent(filename)}&level=${encodeURIComponent(level)}&theme=${encodeURIComponent(theme)}`
+  let res: Response
+  try {
+    res = await fetch(`/api/report/pdf?${qs}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filename, title: opts.title, sas }),
+    })
+  } catch {
+    return { ok: false, error: ENGINE_OFFLINE }
+  }
+  if (!res.ok) {
+    try {
+      const err = (await res.json()) as { error?: string }
+      return { ok: false, error: err.error || `PDF export failed (HTTP ${res.status})` }
+    } catch {
+      return { ok: false, error: `PDF export failed (HTTP ${res.status})` }
+    }
+  }
+  const ctype = (res.headers.get("Content-Type") || "").toLowerCase()
+  if (!ctype.includes("application/pdf")) {
+    return { ok: false, error: "PDF export failed: unexpected server response." }
+  }
+  let url: string | null = null
+  try {
+    const blob = await res.blob()
+    url = URL.createObjectURL(blob)
+    const cleanStem = filename.replace(/\.[^/.]+$/, "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "tunnelscope"
+    const a = document.createElement("a")
+    a.href = url
+    a.download = `${cleanStem}-tunnelscope.pdf`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    const createdUrl = url
+    setTimeout(() => URL.revokeObjectURL(createdUrl), 1000)
+    return { ok: true }
+  } catch {
+    if (url) URL.revokeObjectURL(url)
+    return { ok: false, error: "PDF export failed while downloading the file." }
+  }
+}

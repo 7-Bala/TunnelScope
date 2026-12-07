@@ -157,7 +157,6 @@ def isolation_status() -> dict:
             "profile": "empty Wireshark profile directory", "name_resolution": "off (-n)"}
 
 
-@functools.lru_cache(maxsize=1)
 def _empty_profile() -> str:
     return tempfile.mkdtemp(prefix="tunnelscope-wireshark-profile-")
 
@@ -181,10 +180,14 @@ def _limits(cpu_s: int):
 
 def run_isolated(args: list[str], timeout: int) -> subprocess.CompletedProcess:
     """Run a tshark command (or, in tests, any command) under the T-143 isolation."""
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C", "LC_ALL": "C",
-           "WIRESHARK_CONFIG_DIR": _empty_profile(), "HOME": _empty_profile(), "TMPDIR": tempfile.gettempdir()}
-    return subprocess.run([*sandbox_prefix(), *args], capture_output=True, text=True, timeout=timeout, env=env,
-                          preexec_fn=_limits(timeout + 5), stdin=subprocess.DEVNULL)
+    profile = _empty_profile()
+    try:
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C", "LC_ALL": "C",
+               "WIRESHARK_CONFIG_DIR": profile, "HOME": profile, "TMPDIR": tempfile.gettempdir()}
+        return subprocess.run([*sandbox_prefix(), *args], capture_output=True, text=True, timeout=timeout, env=env,
+                              preexec_fn=_limits(timeout + 5), stdin=subprocess.DEVNULL)
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
 
 
 def _run_fields(pcap: str, display_filter: str, fields: list[str],
@@ -196,20 +199,31 @@ def _run_fields(pcap: str, display_filter: str, fields: list[str],
             "-E", "occurrence=a"]
     for f in fields:
         args += ["-e", f]
+    eff_timeout = DEFAULT_TIMEOUT_S if timeout is None else timeout
     try:
-        proc = run_isolated(args, timeout or DEFAULT_TIMEOUT_S)
+        proc = run_isolated(args, eff_timeout)
     except subprocess.TimeoutExpired:
         raise InputError(
-            f"tshark timed out after {timeout or DEFAULT_TIMEOUT_S}s on {pcap} — "
+            f"tshark timed out after {eff_timeout}s on {pcap} — "
             "raise TUNNELSCOPE_TSHARK_TIMEOUT if this capture is genuinely large"
         ) from None
-    if proc.returncode != 0 and _cut_short(proc) and _has_a_whole_packet(pcap):
+    if proc.returncode != 0 and _cut_short(proc) and _has_a_whole_packet(pcap, timeout=eff_timeout):
         # The file ends inside its last packet (a capture killed before its buffer was flushed is
         # the usual cause). tshark has already printed every whole packet before the cut, so keep
         # them and remember the file was damaged: the caller must not read "not in the file" as
         # "not on the wire" (EXP-37: 24 of 26 real hybrid-PQ captures were cut like this and the
         # whole handshake was intact in the first nine packets).
-        _TRUNCATED.add(_fingerprint(pcap))
+        try:
+            fp = _fingerprint(pcap)
+        except OSError:
+            fp = None
+        if fp is not None:
+            with _CACHE_LOCK:
+                _TRUNCATED[fp] = None
+                _TRUNCATED.move_to_end(fp)
+                cap = max(_CACHE_CAPTURES, 1)
+                while len(_TRUNCATED) > cap:
+                    _TRUNCATED.popitem(last=False)
     elif proc.returncode != 0:
         # tshark's own stderr says WHY (not a capture file, unreadable).
         # Swallowing it into a CalledProcessError leaves the caller guessing.
@@ -228,12 +242,13 @@ def _cut_short(proc) -> bool:
     return "cut short in the middle of a packet" in (proc.stderr or "")
 
 
-def _has_a_whole_packet(pcap: str) -> bool:
+def _has_a_whole_packet(pcap: str, timeout: int | None = None) -> bool:
     """tshark words a file cut off inside its own header the same way as one cut off inside a packet.
     Only the second has anything to analyse, so ask for the first packet. Runs only on the error path."""
+    eff_timeout = DEFAULT_TIMEOUT_S if timeout is None else timeout
     try:
         probe = run_isolated([tshark_bin(), "-n", "-r", str(pcap), "-c", "1", "-T", "fields", "-e", "frame.number"],
-                             DEFAULT_TIMEOUT_S)
+                             eff_timeout)
     except subprocess.TimeoutExpired:
         return False
     return bool(probe.stdout.strip())
@@ -241,15 +256,20 @@ def _has_a_whole_packet(pcap: str) -> bool:
 
 # Captures (by path, mtime, size) whose last packet is cut off. Filled by _run_fields, read by
 # is_truncated(); cleared with the memo so a rewritten file is judged afresh.
-_TRUNCATED: set = set()
+_TRUNCATED: "OrderedDict[tuple, None]" = OrderedDict()
 
 
 def is_truncated(pcap: str) -> bool:
     """Was this capture cut off inside its last packet? Only meaningful after a reader has run on it."""
     try:
-        return _fingerprint(pcap) in _TRUNCATED
+        fp = _fingerprint(pcap)
     except OSError:
         return False
+    with _CACHE_LOCK:
+        hit = fp in _TRUNCATED
+        if hit:
+            _TRUNCATED.move_to_end(fp)
+        return hit
 
 
 # --------------------------------------------------------------------------- #
@@ -279,8 +299,9 @@ def _fingerprint(pcap: str) -> tuple:
 
 def clear_cache() -> None:
     """Drop every memoised capture (tests, and long-lived callers)."""
-    _CACHE.clear()
-    _TRUNCATED.clear()
+    with _CACHE_LOCK:
+        _CACHE.clear()
+        _TRUNCATED.clear()
 
 
 def _memo(fn):

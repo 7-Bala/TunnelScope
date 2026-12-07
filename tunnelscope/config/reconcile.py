@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+from ..evidence.extract import _SIEVE
 from ..evidence.record import EvidenceRecord, Status
 
 MATCH, MISMATCH, NOT_COMPARABLE, NOT_CONFIGURED = "match", "mismatch", "not comparable", "not configured"
@@ -20,6 +21,9 @@ CONSISTENT = "consistent"
 # configured ESP (encr family, integ) -> the T0 sieve's family names (tunnelscope/evidence/extract.py _SIEVE)
 _SIEVE_INTEG = {"HMAC-SHA2-256-128": "HMAC-SHA256-128", "HMAC-SHA1-96": "HMAC-SHA1-96",
                 "HMAC-SHA2-384-192": "HMAC-SHA384-192", "HMAC-SHA2-512-256": "HMAC-SHA512-256"}
+_LEGACY_HMAC96 = {"HMAC-SHA1-96", "HMAC-MD5-96"}
+_ENCR_FAMILY = {"AES-CBC": "AES-CBC", "AES-CTR": "AES-CTR", "3DES": "3DES-CBC",
+                "DES": "DES-CBC", "NULL": "NULL"}
 
 
 @dataclass
@@ -33,16 +37,23 @@ class Comparison:
 
 def esp_family(encr: str, integ: str | None) -> str | None:
     """The sieve family a configured ESP suite belongs to, or None if the sieve has no family for it."""
+    if not encr:
+        return None
     if encr.startswith("AES-GCM-16"):
         return "AES-GCM-16"
     if encr.startswith("AES-CCM-16"):
         return "AES-CCM-16"
     if encr == "ChaCha20-Poly1305":
         return "ChaCha20-Poly1305"
-    fam = {"AES-CBC": "AES-CBC", "AES-CTR": "AES-CTR", "3DES": "3DES-CBC"}.get(
-        next((k for k in ("AES-CBC", "AES-CTR", "3DES") if encr.startswith(k)), ""))
-    if fam and integ in _SIEVE_INTEG:
-        return f"{fam}+{_SIEVE_INTEG[integ]}"
+    fam = next((v for k, v in _ENCR_FAMILY.items() if encr.startswith(k)), None)
+    if not fam or not integ:
+        return None
+    if fam in ("DES-CBC", "NULL") and integ in _LEGACY_HMAC96:
+        cand = f"{fam}+HMAC-96"
+        return cand if cand in _SIEVE else None
+    if integ in _SIEVE_INTEG:
+        cand = f"{fam}+{_SIEVE_INTEG[integ]}"
+        return cand if cand in _SIEVE else None
     return None
 
 
@@ -152,7 +163,9 @@ def reconcile(tunnel: dict, rec: EvidenceRecord) -> list[Comparison]:
                               "several or no children; pick one with --conn/--child (not yet supported)"))
         return out
     esp = child["esp_proposals"]
-    fams = {esp_family(e, (p["integ"] or [None])[0]) for p in esp for e in p["encr"]}
+    fams = {esp_family(e, i) for p in esp for e in p["encr"] for i in (p["integ"] or [None])}
+    if any(not p["encr"] for p in esp):
+        fams.add(None)
     wv, st = _wire(rec, "esp_cipher_family")
     if not esp:
         out.append(Comparison("esp_cipher_family", NOT_CONFIGURED, None, wv, "no esp_proposals (default, or AH only)"))

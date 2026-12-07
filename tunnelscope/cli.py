@@ -24,6 +24,7 @@ from .pq.cbom import to_cyclonedx
 from .report.report import analyze, executive_report, technical_report
 from .report.dashboard import render as render_dashboard
 from .report.fleet import render as render_fleet, render_json as fleet_json, scan as fleet_scan
+from .report.pdf import VALID_LEVELS, VALID_THEMES, render_pdf
 
 
 def cmd_analyze(args):
@@ -211,6 +212,16 @@ def cmd_dashboard(args):
     with open(args.out, "w") as fh:
         fh.write(render_dashboard(args.pcap))
     print(f"wrote {args.out}")
+
+
+def cmd_pdf(args):
+    pdf_bytes = render_pdf(args.pcap, level=args.level, theme=args.theme)
+    try:
+        with open(args.out, "wb") as fh:
+            fh.write(pdf_bytes)
+    except OSError as e:
+        raise InputError(f"cannot write PDF {args.out}: {e}") from None
+    print(f"wrote {args.out} ({len(pdf_bytes)} bytes)")
 
 
 def cmd_crosstier(args):
@@ -667,6 +678,12 @@ def main(argv=None):
     db = sub.add_parser("dashboard", help="self-contained HTML dashboard")
     db.add_argument("pcap"); db.add_argument("-o", "--out", default="tunnelscope-dashboard.html")
     db.set_defaults(func=cmd_dashboard)
+    pf = sub.add_parser("pdf", help="Swiss-editorial PDF assessment dossier")
+    pf.add_argument("pcap")
+    pf.add_argument("-o", "--out", default="tunnelscope-report.pdf")
+    pf.add_argument("--level", choices=list(VALID_LEVELS), default="both")
+    pf.add_argument("--theme", choices=list(VALID_THEMES), default="editorial")
+    pf.set_defaults(func=cmd_pdf)
     ct = sub.add_parser("crosstier", help="reconcile T2 endpoint telemetry against passive findings (Stage 3, C5)")
     ct.add_argument("pcap"); ct.add_argument("telemetry", help="T2 telemetry file (JSON or key: value)")
     ct.add_argument("--json", action="store_true")
