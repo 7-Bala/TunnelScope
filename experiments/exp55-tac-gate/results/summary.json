@@ -1,0 +1,120 @@
+{
+  "counts": {
+    "total_rows": 51,
+    "singles_scored": 32,
+    "mix_sw_scored": 6,
+    "mix_sim_scored": 6,
+    "shaped_total": 3,
+    "neg_ctrl_pairs": 4
+  },
+  "ungated_single_acc": 0.8125,
+  "dec066_baseline": {
+    "single_answered": 17,
+    "single_cov": 0.5312,
+    "single_acc": 1.0,
+    "mixed_leaked": 4,
+    "mixed_total": 12
+  },
+  "tac_gate": {
+    "single_count": 13,
+    "single_cov": 0.4062,
+    "single_acc": 1.0,
+    "bounded_set_count": 4,
+    "bounded_set_hit": 0.75,
+    "combined_cov": 0.5312,
+    "unknown_count": 15,
+    "mixed_leaked_single": 2,
+    "mixed_leaked_any": 2,
+    "mixed_total": 12
+  },
+  "P55_1_jsd_mix": {
+    "auc_rf_mix_sw": 0.8021,
+    "auc_jsd_mix_sw": 0.9688,
+    "auc_rf_all_mix": 0.7578,
+    "auc_jsd_all_mix": 0.7813,
+    "mix_sw_recall_at_le12pct_fpr": 1.0,
+    "single_fpr_at_cut": 0.125,
+    "cut_value": 0.5468
+  },
+  "P55_4_ood": {
+    "mean_ood38_share_singles": 0.0139,
+    "mean_ood46_share_singles": 0.092,
+    "ood38_npz_bytes": 41709,
+    "ood38_fit_seconds": 0.4359,
+    "ood38_load_seconds": 0.0009
+  },
+  "P55_5_rate_invariance": {
+    "max_abs_diff": 0.0
+  },
+  "P55_6_shaped": {
+    "total": 3,
+    "unknown_count": 2,
+    "ip_tfs_stage_count": 1,
+    "rows": [
+      {
+        "tag": "exp55-J-aes256gcm-j40-iptfs.sim",
+        "true_class": "iptfs",
+        "shaped": false,
+        "tac_tier": "UNKNOWN",
+        "tac_stage": "ood_shape",
+        "reason": ""
+      },
+      {
+        "tag": "exp55-J-tfc1400-j40-bulk.tarssh",
+        "true_class": "tfc",
+        "shaped": false,
+        "tac_tier": "SINGLE",
+        "tac_stage": "accepted_single",
+        "reason": ""
+      },
+      {
+        "tag": "exp55-J-tfc1400-j40-interactive.sshsqlite",
+        "true_class": "tfc",
+        "shaped": true,
+        "tac_tier": "UNKNOWN",
+        "tac_stage": "ip_tfs",
+        "reason": "near-constant packet size (1456 B, 99.2% of packets): TFC/MTU padding hides size channel"
+      }
+    ]
+  },
+  "P55_7_neg_ctrl": [
+    {
+      "variant": "bulk.tarssh",
+      "aes128_top": "bulk",
+      "aes256_top": "bulk",
+      "aes128_p1": 0.9219,
+      "aes256_p1": 0.9194,
+      "delta_p1": 0.0025
+    },
+    {
+      "variant": "interactive.sshsqlite",
+      "aes128_top": "interactive",
+      "aes256_top": "interactive",
+      "aes128_p1": 0.9448,
+      "aes256_p1": 0.9139,
+      "delta_p1": 0.0309
+    },
+    {
+      "variant": "voip.pcmu40",
+      "aes128_top": "voip",
+      "aes256_top": "voip",
+      "aes128_p1": 0.7493,
+      "aes256_p1": 0.8453,
+      "delta_p1": 0.096
+    },
+    {
+      "variant": "web.elinks",
+      "aes128_top": "web",
+      "aes256_top": "web",
+      "aes128_p1": 0.47,
+      "aes256_p1": 0.4921,
+      "delta_p1": 0.0221
+    }
+  ],
+  "P55_8_residual_cue": {
+    "single_bv_checked": 8,
+    "single_bv_fpr_at_060": 0.375,
+    "mix_sim_checked": 6,
+    "mix_sim_tpr_at_060": 0.5
+  }
+}
