@@ -55,8 +55,8 @@ longer describes this model; the first capture analysed after a start waits for 
 from __future__ import annotations
 
 import os
+import threading
 from collections import Counter, defaultdict
-from functools import lru_cache
 
 import numpy as np
 
@@ -234,27 +234,46 @@ class SoftVote:
         return (self.a.predict_proba(X) + self.b.predict_proba(X)) / 2
 
 
-@lru_cache(maxsize=1)
-def _model():
-    """Train once per process on the shipped training windows (build/models/make_traffic_data_v2.py).
-    n_jobs=-1 (EXP-20/DEC-037): parallel fit, predictions identical to n_jobs=1 up to floating-point noise (same random_state)."""
-    from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
-    from sklearn.neighbors import NearestNeighbors
-    from sklearn.preprocessing import StandardScaler
+_MODEL_LOCK = threading.Lock()
+_MODEL_VALUE = None
 
-    d = np.load(DATA, allow_pickle=False)
-    X, y = d["X"], d["y"]
-    w = balanced_weights(y, d["family"]) if "family" in d.files else None
-    kw = dict(n_estimators=200, random_state=0, n_jobs=-1, min_samples_leaf=2)
-    rf = SoftVote(RandomForestClassifier(**kw).fit(X, y, sample_weight=w), ExtraTreesClassifier(**kw).fit(X, y, sample_weight=w))
-    # how far is a window from the nearest training window, compared with how far training windows are from each other.
-    # Reported as in_distribution_share; since DEC-066 it no longer stops an answer (EXP-51: on held-out families the
-    # best gate used no distance cut, and on lab F the cut had stopped sessions whose guess was right)
-    sc = StandardScaler().fit(X)
-    Xs = sc.transform(X)
-    nn = NearestNeighbors(n_neighbors=2).fit(Xs)
-    self_dist = nn.kneighbors(Xs)[0][:, 1]          # [:,0] is the point itself
-    return rf, sc, nn, float(np.percentile(self_dist, 99)), int(len(y))
+
+def _clear_model_cache() -> None:
+    global _MODEL_VALUE
+    with _MODEL_LOCK:
+        _MODEL_VALUE = None
+
+
+def _model():
+    """Train once per process (thread-safe) on the shipped training windows (build/models/make_traffic_data_v2.py).
+    n_jobs=-1 (EXP-20/DEC-037): parallel fit, predictions identical to n_jobs=1 up to floating-point noise (same random_state)."""
+    global _MODEL_VALUE
+    if _MODEL_VALUE is not None:
+        return _MODEL_VALUE
+    with _MODEL_LOCK:
+        if _MODEL_VALUE is not None:
+            return _MODEL_VALUE
+        from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
+        from sklearn.neighbors import NearestNeighbors
+        from sklearn.preprocessing import StandardScaler
+
+        d = np.load(DATA, allow_pickle=False)
+        X, y = d["X"], d["y"]
+        w = balanced_weights(y, d["family"]) if "family" in d.files else None
+        kw = dict(n_estimators=200, random_state=0, n_jobs=-1, min_samples_leaf=2)
+        rf = SoftVote(RandomForestClassifier(**kw).fit(X, y, sample_weight=w), ExtraTreesClassifier(**kw).fit(X, y, sample_weight=w))
+        # how far is a window from the nearest training window, compared with how far training windows are from each other.
+        # Reported as in_distribution_share; since DEC-066 it no longer stops an answer (EXP-51: on held-out families the
+        # best gate used no distance cut, and on lab F the cut had stopped sessions whose guess was right)
+        sc = StandardScaler().fit(X)
+        Xs = sc.transform(X)
+        nn = NearestNeighbors(n_neighbors=2).fit(Xs)
+        self_dist = nn.kneighbors(Xs)[0][:, 1]          # [:,0] is the point itself
+        _MODEL_VALUE = (rf, sc, nn, float(np.percentile(self_dist, 99)), int(len(y)))
+        return _MODEL_VALUE
+
+
+_model.cache_clear = _clear_model_cache  # type: ignore[attr-defined]
 
 
 def _packets(esp: list[dict], out_src: str | None) -> list[tuple[float, str, int]]:
