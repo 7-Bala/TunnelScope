@@ -1,9 +1,10 @@
-import { useMemo, useState } from "react"
-import { ChevronDown, FileDown } from "lucide-react"
+import { useMemo, useRef, useState } from "react"
+import { ChevronDown, FileDown, FileText, Layers, Terminal } from "lucide-react"
+import { Popover as PopoverPrimitive } from "radix-ui"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { cn } from "@/lib/utils"
 import { type Gateway, type Finding, postureKind } from "@/lib/fleet"
-import { type AnalyzedSA, type FindingStatus, type VerdictResult, downloadPdfReport, formatValue } from "@/lib/api"
+import { type AnalyzedSA, type FindingStatus, type PdfLevel, type VerdictResult, downloadPdfReport, formatValue } from "@/lib/api"
 import { AttackerPane, ChangesPane, ExplainedPane } from "@/components/dashboard/TunnelAI"
 import { RiskBadge, ThreatPane } from "@/components/dashboard/ThreatMatrix"
 import { IntelPane } from "@/components/dashboard/IntelPane"
@@ -45,6 +46,166 @@ const RESULT: Record<VerdictResult, { t: string; cls: string; order: number }> =
   PASS: { t: "Pass", cls: "text-pos", order: 4 },
 }
 
+const PDF_OPTIONS: {
+  level: PdfLevel
+  label: string
+  description: string
+  tag?: string
+  Icon: typeof FileText
+}[] = [
+  {
+    level: "exec",
+    label: "Non-technical",
+    description: "Plain-English posture, risk score, key issues, and regulatory brief.",
+    Icon: FileText,
+  },
+  {
+    level: "tech",
+    label: "Technical",
+    description: "Wire details, SPIs, threat matrix, verdicts, evidence trail, and CVEs.",
+    Icon: Terminal,
+  },
+  {
+    level: "both",
+    label: "Both",
+    description: "Combined dossier with the summary brief and full technical detail.",
+    tag: "Full",
+    Icon: Layers,
+  },
+]
+
+function PdfExportMenu({
+  onSelect,
+  exporting,
+  labelText,
+  ariaLabel,
+  scopeText,
+  variant = "primary",
+}: {
+  onSelect: (level: PdfLevel) => void
+  exporting: boolean
+  labelText: string
+  ariaLabel: string
+  scopeText: string
+  variant?: "primary" | "subtle"
+}) {
+  const [open, setOpen] = useState(false)
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([])
+
+  const onMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const items = itemRefs.current.filter((el): el is HTMLButtonElement => Boolean(el))
+    if (!items.length) return
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement)
+    if (e.key === "ArrowDown") {
+      e.preventDefault()
+      items[(idx + 1) % items.length].focus()
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault()
+      items[(idx - 1 + items.length) % items.length].focus()
+    } else if (e.key === "Home") {
+      e.preventDefault()
+      items[0].focus()
+    } else if (e.key === "End") {
+      e.preventDefault()
+      items[items.length - 1].focus()
+    }
+  }
+
+  return (
+    <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
+      <PopoverPrimitive.Trigger asChild>
+        <button
+          type="button"
+          disabled={exporting}
+          aria-label={ariaLabel}
+          className={cn(
+            "tactile inline-flex items-center gap-1.5 font-medium transition-colors disabled:opacity-50",
+            variant === "primary"
+              ? "rounded-lg border border-violet/45 bg-violet-bg px-3 py-1.5 text-[12px] text-foreground hover:border-violet hover:bg-violet hover:text-primary-foreground"
+              : "ml-auto rounded-md border border-border bg-secondary/70 px-2.5 py-1 font-sans text-[11.5px] text-foreground/90 hover:border-violet/60 hover:text-foreground",
+          )}
+        >
+          <FileDown className={cn("h-3.5 w-3.5", variant === "subtle" && "text-violet")} strokeWidth={1.75} />
+          <span>{labelText}</span>
+          <ChevronDown
+            className={cn(
+              "h-3 w-3 opacity-70 transition-transform duration-150",
+              open && "rotate-180 opacity-100",
+            )}
+            strokeWidth={1.75}
+          />
+        </button>
+      </PopoverPrimitive.Trigger>
+      <PopoverPrimitive.Portal>
+        <PopoverPrimitive.Content
+          align="end"
+          sideOffset={8}
+          collisionPadding={12}
+          onKeyDown={onMenuKeyDown}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault()
+            itemRefs.current[2]?.focus()
+          }}
+          className={cn(
+            "z-50 w-[296px] max-w-[calc(100vw-24px)] rounded-xl border border-white/[0.09] bg-[#131318] p-1.5 text-popover-foreground outline-none",
+            "shadow-[inset_0_1px_0_rgba(255,255,255,0.10),inset_0_-1px_0_rgba(255,255,255,0.02),0_18px_42px_-14px_rgba(0,0,0,0.92)]",
+            "data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95",
+            "data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95",
+            "data-[side=bottom]:slide-in-from-top-1.5 data-[side=top]:slide-in-from-bottom-1.5",
+          )}
+        >
+          <div className="flex items-center justify-between border-b border-border/70 px-2.5 pb-1.5 pt-1.5">
+            <span className="eyebrow text-faint">Report version</span>
+            <span className="font-mono text-[10.5px] text-faint tnum">{scopeText}</span>
+          </div>
+          <div className="mt-1 flex flex-col gap-0.5">
+            {PDF_OPTIONS.map((opt, idx) => {
+              const Icon = opt.Icon
+              return (
+                <button
+                  key={opt.level}
+                  ref={(el) => {
+                    itemRefs.current[idx] = el
+                  }}
+                  type="button"
+                  onClick={() => {
+                    setOpen(false)
+                    onSelect(opt.level)
+                  }}
+                  className={cn(
+                    "group tactile flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors",
+                    "hover:bg-secondary/90 focus-visible:bg-secondary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-violet/70",
+                  )}
+                >
+                  <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-secondary/70 text-muted-foreground transition-colors group-hover:border-violet/45 group-hover:bg-violet-bg group-hover:text-violet group-focus-visible:border-violet/45 group-focus-visible:bg-violet-bg group-focus-visible:text-violet">
+                    <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-2">
+                      <span className="text-[12.5px] font-medium text-foreground">{opt.label}</span>
+                      {opt.tag && (
+                        <span className="rounded-full bg-violet-bg px-1.5 py-px text-[10px] font-medium text-violet">
+                          {opt.tag}
+                        </span>
+                      )}
+                    </span>
+                    <span className="mt-0.5 block text-[11.5px] leading-snug text-muted-foreground">
+                      {opt.description}
+                    </span>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+          <p className="mt-1 border-t border-border/60 px-2.5 pb-1 pt-1.5 text-[10.5px] text-faint">
+            Swiss-editorial PDF · generated by the engine
+          </p>
+        </PopoverPrimitive.Content>
+      </PopoverPrimitive.Portal>
+    </PopoverPrimitive.Root>
+  )
+}
+
 type Pane = "explained" | "threats" | "vulns" | "attacker" | "changes" | "verdicts" | "evidence" | "blind"
 
 function Detail({ sa }: { sa: AnalyzedSA }) {
@@ -65,13 +226,19 @@ function Detail({ sa }: { sa: AnalyzedSA }) {
     { key: "blind", label: "Not visible from here", n: blind.length },
   ]
 
-  const exportSingle = async () => {
+  const exportSingle = async (level: PdfLevel) => {
     setExporting(true)
     setPdfErr(null)
     try {
       const res = await downloadPdfReport([sa], {
         filename: sa.source,
-        title: `SA Posture Dossier (${sa.src} to ${sa.dst})`,
+        title:
+          level === "exec"
+            ? `Executive SA Brief (${sa.src} to ${sa.dst})`
+            : level === "tech"
+              ? `Technical SA Assessment (${sa.src} to ${sa.dst})`
+              : `SA Posture Dossier (${sa.src} to ${sa.dst})`,
+        level,
         theme: "editorial",
       })
       if (!res.ok) setPdfErr(res.error)
@@ -94,16 +261,14 @@ function Detail({ sa }: { sa: AnalyzedSA }) {
         {sa.score_stability === "fragile" && (
           <span className="font-sans text-faint">scores rest on few rules; read the verdicts, not the number</span>
         )}
-        <button
-          type="button"
-          onClick={exportSingle}
-          disabled={exporting}
-          aria-label={exporting ? "Generating... PDF dossier" : `PDF dossier for ${sa.source}`}
-          className="tactile ml-auto inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/70 px-2.5 py-1 font-sans text-[11.5px] font-medium text-foreground/90 transition-colors hover:border-violet/60 hover:text-foreground disabled:opacity-50"
-        >
-          <FileDown className="h-3.5 w-3.5 text-violet" strokeWidth={1.75} />
-          {exporting ? "Generating..." : "PDF dossier"}
-        </button>
+        <PdfExportMenu
+          onSelect={exportSingle}
+          exporting={exporting}
+          labelText={exporting ? "Generating..." : "PDF dossier"}
+          ariaLabel={exporting ? "Generating... PDF dossier" : `PDF dossier for ${sa.source}`}
+          scopeText="1 SA"
+          variant="subtle"
+        />
       </div>
       {pdfErr && <p role="status" className="mb-2 text-[12px] text-neg">{pdfErr}</p>}
 
@@ -322,15 +487,28 @@ export function FleetRegister({ gateways, title = "Fleet register" }: { gateways
     [filtered],
   )
 
-  const exportAllPdf = async () => {
+  const exportAllPdf = async (level: PdfLevel) => {
     if (!exportableSas.length) return
     setExporting(true)
     setPdfError(null)
     try {
       const sourceLabel = exportableSas.length === 1 ? exportableSas[0].source : "tunnelscope-fleet-dossier"
+      const title =
+        exportableSas.length === 1
+          ? level === "exec"
+            ? "Executive Cryptographic Posture Brief"
+            : level === "tech"
+              ? "Technical Wire & Evidence Assessment"
+              : "Security Assessment & Posture Dossier"
+          : level === "exec"
+            ? `Executive Fleet Brief (${exportableSas.length} SAs)`
+            : level === "tech"
+              ? `Technical Fleet Assessment (${exportableSas.length} SAs)`
+              : `Fleet Assessment Dossier (${exportableSas.length} SAs)`
       const res = await downloadPdfReport(exportableSas, {
         filename: sourceLabel,
-        title: exportableSas.length === 1 ? "Security Assessment & Posture Dossier" : `Fleet Assessment Dossier (${exportableSas.length} SAs)`,
+        title,
+        level,
         theme: "editorial",
       })
       if (!res.ok) setPdfError(res.error)
@@ -371,16 +549,14 @@ export function FleetRegister({ gateways, title = "Fleet register" }: { gateways
           </div>
           {exportableSas.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={exportAllPdf}
-                disabled={exporting}
-                aria-label={exporting ? "Exporting... PDF" : "Export PDF for analysed captures"}
-                className="tactile inline-flex items-center gap-1.5 rounded-lg border border-violet/45 bg-violet-bg px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:border-violet hover:bg-violet hover:text-primary-foreground disabled:opacity-50"
-              >
-                <FileDown className="h-3.5 w-3.5" strokeWidth={1.75} />
-                {exporting ? "Exporting..." : "Export PDF"}
-              </button>
+              <PdfExportMenu
+                onSelect={exportAllPdf}
+                exporting={exporting}
+                labelText={exporting ? "Exporting..." : "Export PDF"}
+                ariaLabel={exporting ? "Exporting... PDF" : "Export PDF for analysed captures"}
+                scopeText={exportableSas.length === 1 ? "1 SA" : `${exportableSas.length} SAs`}
+                variant="primary"
+              />
             </div>
           )}
         </div>

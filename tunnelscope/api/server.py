@@ -728,7 +728,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return
 
         stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(disp_name).stem).strip("-") or "tunnelscope"
-        out_name = f"{stem}-tunnelscope.pdf"
+        suffix = {"exec": "-non-technical", "tech": "-technical"}.get(level, "")
+        out_name = f"{stem}-tunnelscope{suffix}.pdf"
         self._bytes(200, pdf_bytes, "application/pdf", {
             "Content-Disposition": f'attachment; filename="{out_name}"',
             "Cache-Control": "no-store",

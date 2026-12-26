@@ -27,7 +27,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from ..assess.context import _tally, _when, clause_evidence, load_context
-from ..explain.explain import explain_sa
+from ..explain.explain import GLOSSARY, explain_sa
 from .labels import label
 from .report import analyze
 
@@ -1098,6 +1098,11 @@ def _render_editorial_pdf(norm: dict[str, Any], level: str = "both", theme_name:
         "Technical Wire & Evidence Assessment" if level == "tech" else
         "Security Assessment & Posture Dossier"
     )
+    report_subtitle = (
+        "Plain-English tunnel posture, risk summary, key issues, and regulatory context." if level == "exec" else
+        "Wire-level negotiation details, threat matrix, cited verdicts, and verifiable blind spots." if level == "tech" else
+        "Executive plain-English brief followed by wire-level evidence, threats, and cited standards."
+    )
 
     def start_first_page() -> None:
         c.draw_faceted_letterhead_backdrop(band_h=128.0, compact=False)
@@ -1129,7 +1134,7 @@ def _render_editorial_pdf(norm: dict[str, Any], level: str = "both", theme_name:
                 c.text(MARGIN_L, 95.5, line2, size=17.5, color=t["obsidian"], bold=True)
                 sub_y = 111.0
         c.text(MARGIN_L, sub_y,
-               "Evidence-labelled wire posture, cited standards, and verifiable cryptographic blind spots.",
+               report_subtitle,
                size=8.8, color=t["ink_muted"])
         c.y = 148.0
 
@@ -1370,6 +1375,40 @@ def _render_editorial_pdf(norm: dict[str, Any], level: str = "both", theme_name:
             c.y += row_gap
         c.y += (12.0 - row_gap) if card_rows else 12.0
 
+    def _brief_lines(exp_obj: dict[str, Any], *, skip_fail_points: bool = False) -> list[str]:
+        """Collect plain-English explanation lines from either explain_sa() or legacy headline/bullets shape."""
+        items: list[str] = []
+        summary = exp_obj.get("summary_rephrased") or exp_obj.get("summary") or exp_obj.get("headline")
+        if summary:
+            items.append(str(summary))
+        raw_points = exp_obj.get("points")
+        if isinstance(raw_points, list):
+            for pt in raw_points[:5]:
+                if isinstance(pt, dict):
+                    if skip_fail_points and pt.get("kind") == "fail":
+                        continue
+                    pt_txt = pt.get("text_rephrased") or pt.get("text")
+                    if pt_txt:
+                        items.append(f"• {pt_txt}")
+                elif pt:
+                    items.append(f"• {pt}")
+        elif isinstance(exp_obj.get("bullets"), list):
+            items.extend(f"• {b}" for b in exp_obj["bullets"][:4] if b)
+        out: list[str] = []
+        for idx, entry in enumerate(items):
+            if idx > 0:
+                out.append("")
+            out.extend(_wrap_text(entry, GRID_W - 26.0, 7.4))
+        return out
+
+    def _plain_issue_text(fail_item: dict[str, Any]) -> str:
+        rid = str(fail_item.get("rule_id") or "")
+        gloss = GLOSSARY.get(rid)
+        if gloss:
+            what, why, action = gloss
+            return f"What was found: {what}. Why it matters: {why}. Next step: {action}."
+        return str(fail_item.get("message") or fail_item.get("title") or "This security check did not pass.")
+
     # --- Render document body ---
     start_first_page()
 
@@ -1390,17 +1429,26 @@ def _render_editorial_pdf(norm: dict[str, Any], level: str = "both", theme_name:
         mid_grid = GRID_X + GRID_W / 2.0
         post_lbl, kpi_posture, post_fg, post_wash = _posture_style(str(sa.get("posture") or ""), t)
 
-        # Centered SA identity block (wrapped cleanly inside GRID_W - 12.0)
+        # Centered SA identity block (wrapped cleanly inside GRID_W - 12.0); omit raw IKE SPI in exec brief
         sa_title = f"SA {sa_idx:02d}  ·  {sa.get('src', '?')} <-> {sa.get('dst', '?')}"
         title_lines = _wrap_text(sa_title, GRID_W - 12.0, 11.0, bold=True)
-        meta_text = f"SOURCE  {sa.get('source', 'capture')}   ·   IKE SPI  {sa.get('ike_spi', '?_?')}"
+        meta_text = (
+            f"SOURCE  {sa.get('source', 'capture')}"
+            if level == "exec"
+            else f"SOURCE  {sa.get('source', 'capture')}   ·   IKE SPI  {sa.get('ike_spi', '?_?')}"
+        )
         meta_lines = _wrap_text(meta_text, GRID_W - 12.0, 6.9, mono=True)
         hdr_block_h = 58.0 + (len(title_lines) - 1) * 13.0 + (len(meta_lines) - 1) * 9.5
         if hdr_block_h + 74.0 <= PAGE_H - MARGIN_B - 54.0:
             ensure_space(hdr_block_h + 74.0)
         else:
             ensure_space(80.0)
-        draw_rail("01", "ASSESSMENT SUMMARY", "POSTURE + RISK")
+        if level == "exec":
+            draw_rail("01", "EXECUTIVE SUMMARY", "PLAIN ENGLISH")
+        elif level == "tech":
+            draw_rail("01", "WIRE SUMMARY", "POSTURE + RISK")
+        else:
+            draw_rail("01", "ASSESSMENT SUMMARY", "POSTURE + RISK")
 
         ty = c.y + 10.5
         for ln in title_lines:
@@ -1450,6 +1498,21 @@ def _render_editorial_pdf(norm: dict[str, Any], level: str = "both", theme_name:
             c.text(bm, c.y + 35.5, kval, size=14.0, color=kcol, bold=True, mono=True, align="center")
         c.y += box_h + 18.0
 
+        exp = sa.get("explanation") if isinstance(sa.get("explanation"), dict) else {}
+        if level in ("exec", "both"):
+            wrapped_brief = _brief_lines(exp, skip_fail_points=(level == "exec"))
+            if wrapped_brief:
+                draw_callout_panel(
+                    "EXECUTIVE BRIEF" if level == "exec" else "ANALYST BRIEF",
+                    wrapped_brief,
+                    bar_color=t["violet"],
+                    heading_color=t["violet_text"],
+                    heading_size=6.2,
+                    heading_tracking=0.7,
+                    body_size=7.4,
+                    line_h=10.2,
+                )
+
         # Section 02: Centered Baselines 4-col Scorecard + clean sub-row NOTE layout
         b_rows: list[list[dict[str, Any]]] = []
         scores_map = sa.get("scores") if isinstance(sa.get("scores"), dict) else {}
@@ -1489,24 +1552,72 @@ def _render_editorial_pdf(norm: dict[str, Any], level: str = "both", theme_name:
                    size=7.0, color=t["warn_text"], medium=True, align="center")
             c.y += 26.0
 
-        exp = sa.get("explanation") if isinstance(sa.get("explanation"), dict) else {}
-        if exp.get("headline") or exp.get("bullets"):
-            raw_bullets = exp.get("bullets")
-            bullets_list = list(raw_bullets)[:4] if isinstance(raw_bullets, list) else []
-            bullets = ([exp["headline"]] if exp.get("headline") else []) + bullets_list
-            wrapped_bullets: list[str] = []
-            for btxt in bullets:
-                wrapped_bullets.extend(_wrap_text(str(btxt), GRID_W - 26.0, 7.4))
-            draw_callout_panel(
-                "ANALYST BRIEF",
-                wrapped_bullets,
-                bar_color=t["violet"],
-                heading_color=t["violet_text"],
-                heading_size=6.2,
-                heading_tracking=0.7,
-                body_size=7.4,
-                line_h=10.2,
-            )
+        if level == "exec":
+            fails_list = [f for f in (sa.get("fails") or []) if isinstance(f, dict)]
+            ensure_space(64.0)
+            draw_rail("03", "KEY ISSUES", f"{len(fails_list)} OPEN" if fails_list else "NONE SEEN")
+            if fails_list:
+                f_rows = [
+                    [
+                        {"text": "HIGH" if str(f.get("severity") or "") == "high" else ("MED" if str(f.get("severity") or "") == "medium" else "INFO"),
+                         "badge": True,
+                         "fg": t["neg_text"] if str(f.get("severity") or "") == "high" else (t["warn_text"] if str(f.get("severity") or "") == "medium" else t["ink_muted"]),
+                         "wash": t["neg_wash"] if str(f.get("severity") or "") == "high" else (t["warn_wash"] if str(f.get("severity") or "") == "medium" else t["mono_wash"]),
+                         "row_alert": (str(f.get("severity") or "") == "high")},
+                        {"text": _plain_issue_text(f), "color": t["ink"], "size": 7.2},
+                        {"text": str(f.get("rule_id") or ""), "mono": True, "color": t["ink_faint"], "size": 6.6},
+                    ]
+                    for f in fails_list
+                ]
+                draw_centered_table(
+                    [("PRIORITY", 54.0), ("WHAT IT MEANS & RECOMMENDED ACTION", GRID_W - 146.0), ("REFERENCE", 92.0)],
+                    f_rows, row_gap=5.0, card_rows=True,
+                )
+            else:
+                draw_callout_panel(
+                    "NO FAILED CHECKS REPORTED",
+                    _wrap_text(
+                        "No security check failed against the loaded standards. That is not a guarantee that the "
+                        "tunnel is safe: items that cannot be verified from a passive capture are summarized below.",
+                        GRID_W - 26.0, 7.3,
+                    ),
+                    bar_color=t["ink_faint"],
+                    heading_color=t["ink_muted"],
+                    heading_size=6.2,
+                    heading_tracking=0.6,
+                    body_size=7.3,
+                    line_h=10.0,
+                )
+
+            unseen_items = [str(u) for u in (exp.get("unseen") or []) if u]
+            if not unseen_items:
+                raw_gaps = [g for g in (sa.get("gaps") or []) if isinstance(g, dict)]
+                unseen_items = [str(g.get("attribute") or "").replace("_", " ") for g in raw_gaps if g.get("attribute")]
+            if unseen_items:
+                blind_summary = (
+                    "Because this review reads encrypted network traffic passively without VPN keys, the following "
+                    "items could not be confirmed: " + "; ".join(unseen_items[:12])
+                    + (f"; and {len(unseen_items) - 12} more." if len(unseen_items) > 12 else ".")
+                )
+                draw_callout_panel(
+                    "WHAT COULD NOT BE CHECKED",
+                    _wrap_text(blind_summary, GRID_W - 26.0, 7.2),
+                    bar_color=t["ink_faint"],
+                    heading_color=t["ink_faint"],
+                    heading_size=6.0,
+                    heading_tracking=0.55,
+                    body_size=7.2,
+                    line_h=9.8,
+                )
+            continue
+
+        if level == "both":
+            ensure_space(34.0)
+            c.line(GRID_X, c.y + 6.0, GRID_X + GRID_W, c.y + 6.0, t["rule_strong"], lw=0.7)
+            c.text(mid_grid, c.y + 18.0,
+                   "TECHNICAL ASSESSMENT  ·  WIRE EVIDENCE & CITED STANDARDS",
+                   size=6.4, color=t["violet_text"], bold=True, mono=True, align="center", tracking=0.75)
+            c.y += 28.0
 
         kv = sa.get("known_vulnerabilities") if isinstance(sa.get("known_vulnerabilities"), dict) else {}
         kv_products = kv.get("products") if isinstance(kv.get("products"), list) else []
@@ -1549,26 +1660,6 @@ def _render_editorial_pdf(norm: dict[str, Any], level: str = "both", theme_name:
                     [("SOFTWARE", 82.0), ("STATUS", 64.0), ("KNOWN CVES", 88.0), ("REFERENCES", GRID_W - 234.0)],
                     kv_rows,
                 )
-
-        if level == "exec":
-            fails_list = sa.get("fails") if isinstance(sa.get("fails"), list) else []
-            if fails_list:
-                ensure_space(64.0)
-                draw_rail("03", "FAILURES", f"{len(fails_list)} CHECKS")
-                f_rows = [
-                    [
-                        {"text": "FAIL", "badge": True, "fg": t["neg_text"], "wash": t["neg_wash"], "row_alert": True},
-                        {"text": str(f.get("rule_id") or ""), "mono": True, "bold": True, "size": 7.0},
-                        {"text": str(f.get("baseline") or ""), "color": t["ink_muted"], "size": 7.0},
-                        {"text": str(f.get("message") or f.get("title") or ""), "color": t["ink"], "size": 7.2},
-                    ]
-                    for f in fails_list if isinstance(f, dict)
-                ]
-                draw_centered_table(
-                    [("RESULT", 52.0), ("RULE ID", 96.0), ("BASELINE", 92.0), ("DETAIL", GRID_W - 240.0)],
-                    f_rows, row_gap=5.0, card_rows=True,
-                )
-            continue
 
         # Section 03: Threats Matrix — discrete cards with 6pt vertical gaps + centered columns
         threats = risk_obj.get("threats") if isinstance(risk_obj.get("threats"), list) else []
@@ -1672,12 +1763,17 @@ def _render_editorial_pdf(norm: dict[str, Any], level: str = "both", theme_name:
                 line_h=9.8,
             )
 
-    # Section 06: Indian Regulatory Context
+    # Section 06 (04 in exec brief): Indian Regulatory Context
     if norm["india_rows"]:
         ensure_space(78.0)
-        draw_rail("06", "REGULATORY", "INDIA CONTEXT")
+        draw_rail("04" if level == "exec" else "06", "REGULATORY", "INDIA CONTEXT")
         mid_grid = GRID_X + GRID_W / 2.0
-        c.text(mid_grid, c.y + 9.0, "INDIAN REGULATORY CONTEXT (EVIDENCE ONLY)",
+        reg_heading = (
+            "INDIAN REGULATORY SUMMARY (CONTEXT ONLY)"
+            if level == "exec"
+            else "INDIAN REGULATORY CONTEXT (EVIDENCE ONLY)"
+        )
+        c.text(mid_grid, c.y + 9.0, reg_heading,
                size=7.6, color=t["obsidian"], bold=True, align="center", tracking=0.5)
         c.y += 16.0
         if norm["india_disclaimer"]:
@@ -1685,14 +1781,28 @@ def _render_editorial_pdf(norm: dict[str, Any], level: str = "both", theme_name:
             draw_centered_lines(d_lines, size=7.1, color=t["ink_muted"], line_h=9.8, top_pad=4.0, bottom_pad=6.0)
         ind_rows = []
         for r in norm["india_rows"]:
-            f_txt = f"failing: {', '.join(r['failing'])}" if r["failing"] else "no failing evidence rules"
-            ind_rows.append([
-                {"text": r["authority"], "bold": True, "size": 7.1},
-                {"text": r["when"], "mono": True, "size": 6.8, "color": t["ink_faint"]},
-                {"text": f"{r['tally']} ({f_txt})", "mono": True, "size": 6.8,
-                 "color": t["neg_text"] if r["failing"] else t["ink_muted"]},
-            ])
-        draw_centered_table([("INSTRUMENT / CLAUSE", 142.0), ("STATUS", 92.0), ("WIRE EVIDENCE TALLY", GRID_W - 234.0)], ind_rows)
+            if level == "exec":
+                summary_txt = (
+                    f"{len(r['failing'])} open issue(s) to address ({', '.join(r['failing'])})"
+                    if r["failing"]
+                    else "No failed evidence rules seen for this clause"
+                )
+                ind_rows.append([
+                    {"text": r["authority"], "bold": True, "size": 7.1},
+                    {"text": r["when"], "mono": True, "size": 6.8, "color": t["ink_faint"]},
+                    {"text": summary_txt, "size": 7.1,
+                     "color": t["neg_text"] if r["failing"] else t["ink_muted"]},
+                ])
+            else:
+                f_txt = f"failing: {', '.join(r['failing'])}" if r["failing"] else "no failing evidence rules"
+                ind_rows.append([
+                    {"text": r["authority"], "bold": True, "size": 7.1},
+                    {"text": r["when"], "mono": True, "size": 6.8, "color": t["ink_faint"]},
+                    {"text": f"{r['tally']} ({f_txt})", "mono": True, "size": 6.8,
+                     "color": t["neg_text"] if r["failing"] else t["ink_muted"]},
+                ])
+        col3_title = "PLAIN-ENGLISH STATUS" if level == "exec" else "WIRE EVIDENCE TALLY"
+        draw_centered_table([("INSTRUMENT / CLAUSE", 142.0), ("STATUS", 92.0), (col3_title, GRID_W - 234.0)], ind_rows)
 
     return c.to_bytes(f"TunnelScope — {norm['source_label']}")
 
