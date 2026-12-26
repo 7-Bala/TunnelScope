@@ -359,7 +359,7 @@ class _Handler(BaseHTTPRequestHandler):
         if self._refuse_foreign():
             return
         path = urlparse(self.path).path
-        if public_demo() and path in ("/api/remediate/targets", "/api/live", "/api/sites", "/api/history"):
+        if public_demo() and path in ("/api/remediate/targets", "/api/live", "/api/sites", "/api/history", "/api/intel"):
             self._json(403, {"ok": False, "error": DEMO_REFUSAL})
             return
         if path == "/health":
