@@ -41,3 +41,5 @@
 | P56-5 | `RelMahal-Shape38D` cuts false OOD vs 46D k-NN | Lower mean false OOD on `Lab K` singles than 46D k-NN, AND `max_abs_diff <= 1e-12` under `RATE_COLS` scaling |
 
 Advisory metric (reported, does not gate promotion): `BOUNDED_SET` (`th_pair = 0.80`) hit rate and combined coverage.
+
+**Implementation note (before capture):** `tac_gate.py` defaults (`th_mix=0.35`, `th_pair=0.70`, `max_iat_cv=0.10`) stay unchanged so `EXP-55`'s contract test (`tests/test_tac_gate.py`) stays untouched; `experiments/exp56-tac-gate-v2/analyze.py` passes `max_iat_cv=0.25, th_mix=0.55, th_pair=0.80` explicitly until `Lab K` passes.

@@ -244,8 +244,11 @@ def is_constant_rate_shaped(
     """Deterministic RFC 9347 IP-TFS / RFC 4303 TFC shaping pre-gate.
 
     Distinguishes:
-      - TFC MTU padding: all packet lengths identical at >= 1200 B (RFC 4303 §2.7).
-      - Constant-rate IP-TFS: both packet size CV and inter-arrival CV collapse.
+      - TFC MTU padding: all packet lengths identical at >= min_tfc_len (or >= 98% padded
+        in each direction with >= 5 packets), OR minimum length >= min_tfc_len with tight
+        size CV <= max_size_cv (covers strongSwan tfc_padding < MTU, e.g. {1456, 1500}).
+      - Constant-rate IP-TFS: both packet size CV and inter-arrival CV collapse
+        (callers may raise max_iat_cv, e.g. 0.25, to tolerate bridged timer jitter).
     """
     if len(pkts) < 5:
         return False, None
@@ -253,8 +256,15 @@ def is_constant_rate_shaped(
     if len(ordered) < 5:
         return False, None
     sizes = np.array([p[2] for p in ordered], dtype=np.float64)
+    size_mean = float(sizes.mean())
+    size_cv = float(sizes.std() / size_mean) if size_mean > 0 else 1.0
     mode_sz, mode_n = Counter(int(s) for s in sizes.tolist()).most_common(1)[0]
     mode_share = mode_n / len(ordered)
+    if float(sizes.min()) >= min_tfc_len and size_cv <= max_size_cv:
+        return (
+            True,
+            f"all packets >= {int(sizes.min())} B (size CV {size_cv:.3f}): TFC/MTU padding hides size channel",
+        )
     if mode_sz >= min_tfc_len and (mode_n == len(ordered) or (len(ordered) >= 10 and mode_share >= 0.98)):
         # In bidirectional captures, real TFC/MTU padding pads BOTH directions to >= min_tfc_len,
         # whereas high-rate TCP bulk has >= 95% MTU data in one direction and tiny ACKs in the other.
