@@ -67,6 +67,8 @@ class RelMahalShapeOOD:
         y_arr = np.asarray(y)
         if X_arr.ndim != 2 or X_arr.shape[1] != N_V2_FEATURES:
             raise ValueError(f"expected (n, {N_V2_FEATURES}) feature matrix, got {X_arr.shape}")
+        if not np.all(np.isfinite(X_arr)):
+            raise ValueError("feature matrix contains non-finite values")
         if not (0.0 < quantile < 1.0):
             raise ValueError("quantile must be in (0, 1)")
 
@@ -121,11 +123,12 @@ class RelMahalShapeOOD:
         return best - db
 
     def ood_share(self, X: np.ndarray) -> float:
-        """Fraction of windows exceeding the training-calibrated threshold (1.0 when empty)."""
+        """Fraction of windows exceeding the threshold or non-finite (fail-closed: 1.0 when empty)."""
         X_arr = np.asarray(X, dtype=np.float64)
         if X_arr.size == 0:
             return 1.0
-        return float((self.scores(X_arr) > self.threshold).mean())
+        s = self.scores(X_arr)
+        return float((~np.isfinite(s) | (s > self.threshold)).mean())
 
     def save_npz(self, path: str | os.PathLike[str]) -> Path:
         dest = Path(path)
@@ -206,10 +209,14 @@ def jsd_mix_score(P: np.ndarray) -> dict[str, float]:
       - `mutual_info`: Jensen gap `H(mean) - mean(H_w)` >= 0
     """
     P_arr = np.asarray(P, dtype=np.float64)
+    if P_arr.size > 0 and (not np.all(np.isfinite(P_arr)) or np.any(P_arr < 0.0)):
+        raise ValueError("probability matrix contains non-finite or negative values")
     if P_arr.ndim != 2 or len(P_arr) < 2:
         return {"score": 0.0, "js_max": 0.0, "js_mean": 0.0, "top_w_std": 0.0, "mutual_info": 0.0}
     row_sums = P_arr.sum(axis=1, keepdims=True)
-    P_norm = np.where(row_sums > 0, P_arr / np.where(row_sums > 0, row_sums, 1.0), 1.0 / P_arr.shape[1])
+    if np.any(row_sums <= 0.0):
+        raise ValueError("probability matrix contains a zero-sum row")
+    P_norm = P_arr / row_sums
     top_w = P_norm.max(axis=1)
     top_w_std = float(top_w.std())
     js_vals = [_js(P_norm[i], P_norm[j]) for i in range(len(P_norm)) for j in range(i + 1, len(P_norm))]
@@ -242,10 +249,32 @@ def is_constant_rate_shaped(
     """
     if len(pkts) < 5:
         return False, None
-    ordered = sorted(pkts, key=lambda p: p[0])
+    ordered = sorted((p for p in pkts if math.isfinite(p[0]) and p[2] > 0), key=lambda p: p[0])
+    if len(ordered) < 5:
+        return False, None
     sizes = np.array([p[2] for p in ordered], dtype=np.float64)
-    if len(set(sizes.tolist())) == 1 and float(sizes[0]) >= min_tfc_len:
-        return True, f"constant packet size ({int(sizes[0])} B): TFC/MTU padding hides size channel"
+    mode_sz, mode_n = Counter(int(s) for s in sizes.tolist()).most_common(1)[0]
+    mode_share = mode_n / len(ordered)
+    if mode_sz >= min_tfc_len and (mode_n == len(ordered) or (len(ordered) >= 10 and mode_share >= 0.98)):
+        # In bidirectional captures, real TFC/MTU padding pads BOTH directions to >= min_tfc_len,
+        # whereas high-rate TCP bulk has >= 95% MTU data in one direction and tiny ACKs in the other.
+        out_sz = [int(p[2]) for p in ordered if p[1] == "out"]
+        in_sz = [int(p[2]) for p in ordered if p[1] == "in"]
+        bidir_tfc = True
+        if len(out_sz) >= 5 and len(in_sz) >= 5:
+            o_mode, o_n = Counter(out_sz).most_common(1)[0]
+            i_mode, i_n = Counter(in_sz).most_common(1)[0]
+            bidir_tfc = (
+                o_mode >= min_tfc_len and i_mode >= min_tfc_len
+                and (o_n / len(out_sz)) >= 0.98 and (i_n / len(in_sz)) >= 0.98
+            )
+        if bidir_tfc:
+            if mode_n == len(ordered):
+                return True, f"constant packet size ({mode_sz} B): TFC/MTU padding hides size channel"
+            return (
+                True,
+                f"near-constant packet size ({mode_sz} B, {mode_share:.1%} of packets): TFC/MTU padding hides size channel",
+            )
     if len(ordered) < min_pkts:
         return False, None
     ts = np.array([p[0] for p in ordered], dtype=np.float64)
@@ -352,6 +381,11 @@ def tac_decide(
     th_ood_hard: float = 0.90,
 ) -> dict[str, Any]:
     """Tri-tier honest classification decision: `SINGLE` | `BOUNDED_SET` | `UNKNOWN`."""
+    P_arr = np.asarray(P, dtype=np.float64)
+    if len(classes) == 0:
+        raise ValueError("classes must be non-empty")
+    if P_arr.ndim == 2 and P_arr.shape[1] != len(classes):
+        raise ValueError(f"classes length ({len(classes)}) does not match P columns ({P_arr.shape[1]})")
     if is_shaped:
         return {
             "tier": "UNKNOWN",
@@ -361,7 +395,6 @@ def tac_decide(
             "label_suppressed": True,
             "reason": shaped_reason or "constant-rate IP-TFS/TFC shaping flattens size and timing",
         }
-    P_arr = np.asarray(P, dtype=np.float64)
     if P_arr.ndim != 2 or len(P_arr) < _at.MIN_WINDOWS:
         return {
             "tier": "UNKNOWN",
@@ -371,16 +404,47 @@ def tac_decide(
             "label_suppressed": True,
             "reason": f"fewer than {_at.MIN_WINDOWS} complete windows",
         }
+    ood_f = float(ood_share)
+    res_f = float(residual_score)
+    if not math.isfinite(ood_f) or not (0.0 <= ood_f <= 1.0):
+        return {
+            "tier": "UNKNOWN",
+            "gate_stage": "invalid_input",
+            "set": [],
+            "labels": [],
+            "label_suppressed": True,
+            "reason": "non-finite or out-of-range OOD share",
+        }
+    if not math.isfinite(res_f):
+        return {
+            "tier": "UNKNOWN",
+            "gate_stage": "invalid_input",
+            "set": [],
+            "labels": [],
+            "label_suppressed": True,
+            "reason": "non-finite residual mixing score",
+        }
+    row_sums = P_arr.sum(axis=1, keepdims=True)
+    if not np.all(np.isfinite(P_arr)) or np.any(P_arr < 0.0) or np.any(row_sums <= 0.0):
+        return {
+            "tier": "UNKNOWN",
+            "gate_stage": "invalid_input",
+            "set": [],
+            "labels": [],
+            "label_suppressed": True,
+            "reason": "invalid probability matrix (non-finite, negative, or zero-sum row)",
+        }
 
-    mix = jsd_mix_score(P_arr)
-    mean_p = P_arr.mean(axis=0)
+    P_norm = P_arr / row_sums
+    mix = jsd_mix_score(P_norm)
+    mean_p = P_norm.mean(axis=0)
     order = np.argsort(mean_p)[::-1]
     p1 = float(mean_p[order[0]])
     p2 = float(mean_p[order[1]]) if len(order) > 1 else 0.0
     margin = p1 - p2
     c1 = str(classes[order[0]])
     c2 = str(classes[order[1]]) if len(order) > 1 else c1
-    picks = P_arr.argmax(axis=1)
+    picks = P_norm.argmax(axis=1)
     agree = Counter(picks.tolist()).most_common(1)[0][1] / len(picks)
     common = {
         "p1": round(p1, 3),
@@ -392,8 +456,8 @@ def tac_decide(
         "js_max": round(mix["js_max"], 4),
         "top_w_std": round(mix["top_w_std"], 4),
         "mutual_info": round(mix["mutual_info"], 4),
-        "ood_share": round(float(ood_share), 3),
-        "residual_score": round(float(residual_score), 4),
+        "ood_share": round(ood_f, 3),
+        "residual_score": round(res_f, 4),
     }
 
     if mix["score"] >= th_mix:
@@ -406,7 +470,7 @@ def tac_decide(
             "label_suppressed": True,
             "reason": "window probabilities diverge (likely temporally mixed traffic)",
         }
-    if enforce_residual and residual_score >= th_residual:
+    if enforce_residual and res_f >= th_residual:
         return {
             **common,
             "tier": "UNKNOWN",
@@ -416,7 +480,7 @@ def tac_decide(
             "label_suppressed": True,
             "reason": "persistent small non-modal packets inside a dominant stream (exploratory residual cue)",
         }
-    if ood_share >= th_ood_hard:
+    if ood_f >= th_ood_hard:
         return {
             **common,
             "tier": "UNKNOWN",

@@ -211,3 +211,67 @@ def test_assess_tac_gate_on_real_capture():
         assert len(dec["set"]) == 1
     else:
         assert len(dec["set"]) == 2
+
+
+def test_tac_gate_fail_closed_and_edge_cases():
+    # 1. RelMahalShapeOOD.ood_share fails closed on NaN / Inf rows
+    ood = tg.load_default_ood()
+    assert ood is not None
+    bad_nan = np.full((3, tg.N_V2_FEATURES), np.nan)
+    bad_inf = np.full((2, tg.N_V2_FEATURES), np.inf)
+    assert ood.ood_share(bad_nan) == 1.0
+    assert ood.ood_share(bad_inf) == 1.0
+
+    # RelMahalShapeOOD.fit rejects non-finite inputs
+    with pytest.raises(ValueError, match="non-finite"):
+        tg.RelMahalShapeOOD.fit(bad_nan, np.array(["a", "b", "c"]))
+
+    # 2. tac_decide fails closed on NaN / out-of-range ood_share, residual_score, or P
+    p_ok = np.tile([0.02, 0.72, 0.08, 0.04, 0.06, 0.03, 0.03, 0.02], (6, 1))
+    for bad_ood in (math.nan, math.inf, -0.1, 1.5):
+        d = tg.tac_decide(p_ok, at.CLASSES, ood_share=bad_ood)
+        assert d["tier"] == "UNKNOWN" and d["gate_stage"] == "invalid_input" and d["label_suppressed"] is True
+
+    for bad_res in (math.nan, math.inf):
+        d = tg.tac_decide(p_ok, at.CLASSES, residual_score=bad_res, enforce_residual=False)
+        assert d["tier"] == "UNKNOWN" and d["gate_stage"] == "invalid_input" and d["label_suppressed"] is True
+
+    p_nan = p_ok.copy()
+    p_nan[2, 1] = math.nan
+    assert tg.tac_decide(p_nan, at.CLASSES)["gate_stage"] == "invalid_input"
+
+    p_neg = p_ok.copy()
+    p_neg[0, 0] = -0.1
+    assert tg.tac_decide(p_neg, at.CLASSES)["gate_stage"] == "invalid_input"
+
+    p_zero = p_ok.copy()
+    p_zero[1, :] = 0.0
+    assert tg.tac_decide(p_zero, at.CLASSES)["gate_stage"] == "invalid_input"
+
+    # 3. tac_decide raises ValueError on classes length mismatch or empty classes
+    with pytest.raises(ValueError, match="classes length"):
+        tg.tac_decide(p_ok, at.CLASSES[:3])
+    with pytest.raises(ValueError, match="non-empty"):
+        tg.tac_decide(p_ok, [])
+
+    # 4. jsd_mix_score raises ValueError on NaN, negative, or zero-sum rows instead of returning 0.0
+    with pytest.raises(ValueError, match="non-finite or negative"):
+        tg.jsd_mix_score(p_nan)
+    with pytest.raises(ValueError, match="non-finite or negative"):
+        tg.jsd_mix_score(p_neg)
+    with pytest.raises(ValueError, match="zero-sum"):
+        tg.jsd_mix_score(p_zero)
+
+    # 5. is_constant_rate_shaped handles 1 stray control/ACK packet in TFC/MTU-padded stream
+    tfc_stray = [(i * 0.02 + (0.01 if i % 2 else 0.0), "out", 1472) for i in range(50)]
+    tfc_stray.append((1.05, "in", 60))
+    shaped, reason = tg.is_constant_rate_shaped(tfc_stray)
+    assert shaped is True and "TFC" in (reason or "")
+
+    # But 10% small packets (like normal bulk with TCP ACKs) is NOT flagged as TFC
+    not_tfc = [(i * 0.02, "out", 1472) for i in range(45)] + [(i * 0.02 + 0.005, "in", 60) for i in range(5)]
+    assert tg.is_constant_rate_shaped(not_tfc)[0] is False
+
+    # And asymmetric high-rate TCP bulk (98.4% 1500B data out, 100% 108B ACKs in) is NOT flagged as TFC
+    asym_bulk = [(i * 0.001, "out", 1500) for i in range(500)] + [(i * 0.06, "in", 108) for i in range(8)]
+    assert tg.is_constant_rate_shaped(asym_bulk)[0] is False
