@@ -265,28 +265,55 @@ def extract_ppk(r: EvidenceRecord) -> None:
 
 
 # T-127 / EXP-29: implementation fingerprints, written from the TRAIN split only (strongSwan 5.9.8 EXP-01/02,
-# Libreswan 5.4 EXP-07 x5, MikroTik RouterOS 7.24.4 EXP-26 M1-M4). Notify type ORDER in the sender's own
-# IKE_SA_INIT message (plaintext). NAT_D 16388/16389, IKEV2_FRAGMENTATION_SUPPORTED 16430,
-# SIGNATURE_HASH_ALGORITHMS 16431. None of the training captures carries a Vendor ID.
+# Libreswan 5.4 EXP-07 x5, MikroTik RouterOS 7.24.4 EXP-26 M1-M4), plus strongSwan PSK responder notifies
+# (NAT_D, NAT_D, FRAG, CHILDLESS 16418) and explicit Vendor ID strings (e.g. FortiGate). None of these overlap.
+_VID_RULES = (
+    ("FortiGate", "Vendor ID names Fortigate", lambda vid: "fortigate" in vid.lower()),
+    ("strongSwan", "Vendor ID names strongSwan", lambda vid: bool(re.search(r"\bstrongswan\b", vid, re.I))),
+    ("Libreswan", "Vendor ID names Libreswan", lambda vid: bool(re.search(r"\blibreswan\b", vid, re.I))),
+    ("SonicWall", "Vendor ID names SonicWall", lambda vid: "sonicwall" in vid.lower()),
+    ("Juniper NetScreen", "Vendor ID names NetScreen", lambda vid: "netscreen" in vid.lower()),
+)
+
 IMPL_RULES = (
-    ("strongSwan", "notifies start NAT_D, NAT_D, FRAG, HASH_ALG", lambda seq, m, pad: seq[:4] == [16388, 16389, 16430, 16431]),
+    ("strongSwan", "notifies start NAT_D, NAT_D, FRAG, HASH_ALG (or responder NAT_D, NAT_D, FRAG, CHILDLESS)",
+     lambda seq, m, pad: seq[:4] == [16388, 16389, 16430, 16431]
+     or (bool(m.get("is_response")) and seq[:4] == [16388, 16389, 16430, 16418])),
     ("Libreswan", "notifies start FRAG, NAT_D, NAT_D", lambda seq, m, pad: seq[:3] == [16430, 16388, 16389]),
     ("MikroTik RouterOS", "notifies exactly NAT_D, NAT_D, FRAG and extra padding on its empty encrypted messages",
      lambda seq, m, pad: seq == [16388, 16389, 16430] and pad),
 )
 
 
+def _vid_matches(vids: list[str]) -> list[tuple[str, str]]:
+    hits: list[tuple[str, str]] = []
+    for vid in vids or []:
+        for name, desc, pred in _VID_RULES:
+            if pred(vid) and all(h[0] != name for h in hits):
+                hits.append((name, desc))
+    return hits
+
+
 def extract_implementation(r: EvidenceRecord) -> None:
-    """Which IKE implementation sent each end's IKE_SA_INIT (initiator / responder), or None for that end.
+    """Which IKE implementation sent each end's initial IKE handshake (initiator / responder), or None.
     Informational: it never changes a verdict. Error-only responses (no proposal selected) are ignored."""
     ike = getattr(r, "_ike", [])
     init = [m for m in ike if m["exchange"] == 34]
-    req = next((m for m in init if not m["is_response"]), None)
-    resp = [m for m in init if m["is_response"] and m["transform_types"]]
-    ends = {"initiator": req, "responder": resp[-1] if resp else None}
-    if not req and not resp:
-        r.add(Finding("implementation", Status.UNKNOWN, Vantage.T0, "fingerprint (EXP-29)", note="no IKE_SA_INIT visible"))
-        return
+    if init:
+        req = next((m for m in init if not m["is_response"]), None)
+        resp = [m for m in init if m["is_response"] and m["transform_types"]]
+        ends = {"initiator": req, "responder": resp[-1] if resp else None}
+    else:
+        ike1 = [m for m in ike if m.get("exchange") in (2, 4)]
+        if not ike1:
+            r.add(Finding("implementation", Status.UNKNOWN, Vantage.T0, "fingerprint (EXP-29)",
+                          note="no IKE_SA_INIT visible"))
+            return
+        init_src = ike1[0]["src"]
+        ends = {
+            "initiator": next((m for m in ike1 if m.get("src") == init_src and m.get("vendor_ids")), ike1[0]),
+            "responder": next((m for m in ike1 if m.get("src") != init_src and m.get("vendor_ids")), None),
+        }
     val = lambda a: r.findings[a].value if a in r.findings and isinstance(r.findings[a].value, str) else None
     labels, why, ev = {}, [], []
     for end, m in ends.items():
@@ -296,17 +323,23 @@ def extract_implementation(r: EvidenceRecord) -> None:
         sent = [x for x in ike if x.get("src") == m["src"]]
         pad = ike_extra_padding(sent, val("ike_encr"), val("ike_integ")) is not None
         hits = [(name, desc) for name, desc, rule in IMPL_RULES if rule(m["notify_types"], m, pad)]
-        ev.append(EvidencePtr(r.source_pcap, m["frame"], "isakmp.notify.msgtype", str(m["notify_types"])))
+        used_vid = False
+        if not hits and m.get("vendor_ids"):
+            hits = _vid_matches(m["vendor_ids"])
+            used_vid = bool(hits)
+        field = "isakmp.vid_string" if (used_vid or (m.get("vendor_ids") and not m.get("notify_types"))) else "isakmp.notify.msgtype"
+        ev_val = str(m["vendor_ids"]) if field == "isakmp.vid_string" else str(m["notify_types"])
+        ev.append(EvidencePtr(r.source_pcap, m["frame"], field, ev_val))
         if len(hits) == 1:
             labels[end] = hits[0][0]
             why.append(f"{end}: {hits[0][0]} ({hits[0][1]})")
         else:
-            why.append(f"{end}: no single fingerprint matches (notifies {m['notify_types']})")
+            why.append(f"{end}: no single fingerprint matches (notifies {m['notify_types']}, vids {m.get('vendor_ids', [])})")
     status = Status.INFERRED if any(labels.values()) else Status.UNKNOWN
     r.add(Finding("implementation", status, Vantage.T1, "fingerprint (EXP-29)",
                   value=labels if status is Status.INFERRED else None, confidence=0.8 if status is Status.INFERRED else 1.0,
-                  evidence=ev, note="; ".join(why) + ". Fingerprints from 3 implementations only (EXP-29); an "
-                  "implementation never seen reads as UNKNOWN or, if it copies another's notify order, could be mislabeled"))
+                  evidence=ev, note="; ".join(why) + ". Fingerprints from known notify/VID signatures (EXP-29+); an "
+                  "unseen implementation reads as UNKNOWN or, if it copies another's pattern, could be mislabeled"))
 
 
 def min_empty_sk_len(encr: str | None, integ: str | None) -> int:
@@ -793,7 +826,8 @@ def detect_ke_anomaly(init_reqs: list[dict]) -> tuple[str | None, str]:
         for group, data in zip(m.get("ke_groups", []), m.get("ke_data", [])):
             if not data:
                 continue
-            if set(data) == {"0"}:
+            clean = data.replace(":", "").strip() if isinstance(data, str) else ""
+            if clean and set(clean) == {"0"}:
                 return "malformed-ke", (f"an IKE_SA_INIT KE payload (frame {m['frame']}) carries all-zero key "
                                         f"exchange data for group {group}")
             fixed = _KE_FIXED_LEN.get(group)
@@ -846,14 +880,27 @@ def detect_init_missing_payloads(init_reqs: list[dict]) -> tuple[str | None, str
 
 
 def extract_ike_attack_patterns(r: EvidenceRecord) -> None:
-    """T-131 / EXP-34: the three plaintext-IKEv2 attack-pattern detectors above, as findings on one SA."""
+    """T-131 / EXP-34: the three plaintext-IKEv2 attack-pattern detectors above, plus zero-KE IKEv1 anomaly."""
     ike = getattr(r, "_ike", [])
     if not ike:
         return
     init_reqs = [m for m in ike if m["exchange"] == 34 and not m["is_response"]]
+    ke_res = detect_ke_anomaly(init_reqs)
+    ke_frame = init_reqs[0]["frame"] if init_reqs else None
+    if ke_res[0] is None:
+        for m in ike:
+            if m.get("exchange") in (2, 4):
+                for d in m.get("ke_data", []):
+                    clean = d.replace(":", "").strip() if isinstance(d, str) else ""
+                    if clean and set(clean) == {"0"}:
+                        ke_res = ("malformed-ke", f"an IKEv1 KE payload (frame {m['frame']}) carries all-zero key exchange data")
+                        ke_frame = m["frame"]
+                        break
+            if ke_res[0] is not None:
+                break
     method = "EXP-34 IKE attack patterns (T-131)"
     for attr, (value, note), frame in (
-        ("ke_payload_anomaly", detect_ke_anomaly(init_reqs), (init_reqs[0]["frame"] if init_reqs else None)),
+        ("ke_payload_anomaly", ke_res, ke_frame),
         ("informational_before_auth", detect_informational_before_auth(ike), None),
         ("init_missing_payloads", detect_init_missing_payloads(init_reqs), (init_reqs[0]["frame"] if init_reqs else None)),
     ):

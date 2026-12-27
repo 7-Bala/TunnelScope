@@ -966,11 +966,14 @@ def _normalize_report_data(data: dict[str, Any], source_override: str | None = N
                 "anomaly": sa.get("anomaly"),
             }
             sa_dict["explanation"] = explain_sa(sa_dict, sa_dict["anomaly"])
-            try:
-                from ..intel.lookup import known_vulnerabilities
-                sa_dict["known_vulnerabilities"] = known_vulnerabilities(r.findings)
-            except Exception:
-                sa_dict["known_vulnerabilities"] = None
+            if isinstance(sa.get("known_vulnerabilities"), dict):
+                sa_dict["known_vulnerabilities"] = sa["known_vulnerabilities"]
+            else:
+                try:
+                    from ..intel.lookup import known_vulnerabilities
+                    sa_dict["known_vulnerabilities"] = known_vulnerabilities(r.findings)
+                except Exception:
+                    sa_dict["known_vulnerabilities"] = None
         else:
             raw_verdicts = sa.get("verdicts")
             verdicts = [v for v in raw_verdicts if isinstance(v, dict)] if isinstance(raw_verdicts, list) else []
@@ -1648,10 +1651,15 @@ def _render_editorial_pdf(norm: dict[str, Any], level: str = "both", theme_name:
                 top_ids = ", ".join(top_parts)
                 total_cves = _safe_int(cnts.get("total"), 0)
                 kev_cves = _safe_int(cnts.get("kev"), 0)
+                filt_cves = _safe_int(cnts.get("version_filtered_out"), 0)
+                sw_label = str(prod.get("implementation") or "unknown")
+                if prod.get("version"):
+                    sw_label += f" v{prod['version']}"
+                cve_text = f"{total_cves} CVEs ({kev_cves} KEV" + (f", {filt_cves} filt." if filt_cves else "") + ")"
                 kv_rows.append([
-                    {"text": str(prod.get("implementation") or "unknown"), "bold": True},
+                    {"text": sw_label, "bold": True},
                     {"text": "INFERRED", "badge": True, "fg": t["ink_muted"], "wash": t["mono_wash"]},
-                    {"text": f"{total_cves} CVEs ({kev_cves} KEV)", "mono": True,
+                    {"text": cve_text, "mono": True,
                      "color": t["neg_text"] if kev_cves else t["ink_muted"]},
                     {"text": f"{srcs}  {('[' + top_ids + ']') if top_ids else ''}".strip(), "mono": True, "size": 6.8, "color": t["ink_muted"]},
                 ])
@@ -1822,7 +1830,9 @@ def render_pdf_from_analysis(data: dict[str, Any], level: str = "both", theme: s
 
 
 def render_pdf(pcap: str, level: str = "both", theme: str = "editorial",
-               title: str | None = None, generated_at: _dt.datetime | None = None) -> bytes:
+               title: str | None = None, generated_at: _dt.datetime | None = None,
+               profiles: list[str] | None = None, full: bool = False,
+               telemetry: dict | str | None = None, config_path: str | None = None) -> bytes:
     """Analyze a `.pcap`/`.pcapng` capture and render the canonical Swiss-editorial PDF dossier."""
-    a = analyze(pcap)
+    a = analyze(pcap, profiles=profiles, full=full, telemetry=telemetry, config_path=config_path)
     return render_pdf_from_analysis(a, level=level, theme=theme, source=pcap, title=title, generated_at=generated_at)

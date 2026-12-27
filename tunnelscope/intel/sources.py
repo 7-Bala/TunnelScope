@@ -48,3 +48,20 @@ PRODUCTS = {
     "Libreswan": {"nvd_keyword": "libreswan", "cpe": ":libreswan:libreswan:", "kev": ("libreswan", None), "euvd_vendor": "libreswan"},
     "MikroTik RouterOS": {"nvd_keyword": "mikrotik routeros", "cpe": ":mikrotik:routeros:", "kev": ("mikrotik", "routeros"), "euvd_vendor": "mikrotik"},
 }
+
+# Additional vendor signatures resolved from explicit IKEv1/IKEv2 Vendor IDs (kept separate so PRODUCTS
+# stays aligned with the EXP-29 baseline product set).
+EXTRA_PRODUCTS = {
+    "FortiGate": {
+        "nvd_keyword": "fortinet fortios",
+        "cpe": ":fortinet:fortios:",
+        "cpe_aliases": (":fortinet:fortigate_",),
+        "kev": ("fortinet", "fortios"),
+        "euvd_vendor": "fortinet",
+    },
+}
+
+
+def product_meta(implementation: str) -> dict | None:
+    """Return source-query metadata for a fingerprinted or T2-supplied implementation name."""
+    return PRODUCTS.get(implementation) or EXTRA_PRODUCTS.get(implementation)

@@ -142,6 +142,15 @@ GLOSSARY = {
     "NSA-ESP-OUTDATED": ("the data packets' sizes fit only DES or 3DES",
                          "NSA's guide names DES and 3DES as outdated",
                          "move the data (ESP) cipher to AES-GCM or AES-CBC"),
+    "RFC9395-IKEV1-ENCR": ("the IKEv1 handshake negotiated a weak legacy cipher such as DES or 3DES",
+                           "DES can be brute-forced directly and 3DES is legacy with 64-bit block limits; IKEv1 itself is deprecated",
+                           "upgrade the cipher to AES (and migrate the tunnel to IKEv2)"),
+    "RFC9395-IKEV1-PRF": ("the IKEv1 handshake negotiated a legacy hash or PRF (MD5 or SHA-1)",
+                          "MD5 is forbidden and SHA-1 is deprecated due to collision weaknesses",
+                          "configure SHA-256 or stronger (and migrate the tunnel to IKEv2)"),
+    "RFC9395-IKEV1-DH": ("the IKEv1 handshake negotiated a discouraged Diffie-Hellman group (such as MODP-768, 1024, or 1536)",
+                         "these small groups fall below modern security margins and are vulnerable to precomputation attacks",
+                         "configure DH group 14 (MODP-2048) or stronger, and migrate to IKEv2"),
 }
 
 # what a status means, for gaps
@@ -158,13 +167,18 @@ def explain_sa(sa: dict, anomaly: dict | None = None, local_llm: bool | None = N
                api_llm: bool | None = None) -> dict:
     """Stage 1. `sa` is one entry of api.server.analysis_json()['sas']."""
     fails = [v for v in sa["verdicts"] if v["verdict"] == "FAIL"]
+    contras = [v for v in sa["verdicts"] if v["verdict"] == "CONTRADICTORY"]
     passes = [v for v in sa["verdicts"] if v["verdict"] == "PASS"]
     highs = [v for v in fails if v["severity"] == "high"]
     head = (f"This tunnel between {sa['src']} and {sa['dst']} was checked against {len(sa['verdicts'])} rules: "
             f"{len(passes)} passed, {len(fails)} failed"
             + (f", {len(highs)} of them high severity" if highs else "")
+            + (f", {len(contras)} contradictory" if contras else "")
             + ", and the rest could not be judged from this capture.")
     points = []
+    for v in sorted(contras, key=lambda v: v["rule_id"]):
+        points.append({"kind": "contradiction", "rule_id": v["rule_id"], "severity": v["severity"],
+                       "text": f"{v['rule_id']} (CONTRADICTORY): evidence sources disagree — {v.get('message') or v['title']}."})
     for v in sorted(fails, key=lambda v: ({"high": 0, "medium": 1}.get(v["severity"], 2), v["rule_id"])):
         g = GLOSSARY.get(v["rule_id"])
         ob = v.get("observed")
@@ -194,7 +208,7 @@ def explain_sa(sa: dict, anomaly: dict | None = None, local_llm: bool | None = N
     elif anomaly and anomaly.get("status") == "learning":
         points.append({"kind": "anomaly", "text": f"Still learning this tunnel's normal behaviour "
                                                   f"({anomaly['observations']} of {anomaly['needed']} observations)."})
-    if not fails:
+    if not fails and not contras:
         points.insert(0, {"kind": "ok", "text": "No rule failed. That is not the same as secure: "
                                                 "some checks could not be made from this capture (listed below)."})
     res = {"summary": head + " " + _posture_line(sa), "points": points, "unseen": unseen, "source": "template"}

@@ -19,7 +19,7 @@ import sys
 from .errors import InputError, TunnelScopeError
 from .evidence.extract import build_records
 from .ingest.tshark import capture_summary, preflight, REQUIRED_FIELDS
-from .assess.engine import assess_record, load_baselines
+from .assess.engine import assess_record, available_profiles, load_baselines
 from .pq.cbom import to_cyclonedx
 from .report.report import analyze, executive_report, technical_report
 from .report.dashboard import render as render_dashboard
@@ -29,6 +29,56 @@ from .report.pdf import VALID_LEVELS, VALID_THEMES, render_pdf
 
 def cmd_analyze(args):
     summ = capture_summary(args.pcap)
+    full = bool(getattr(args, "full", False))
+    profiles = available_profiles() if full else getattr(args, "profile", None)
+    tel = getattr(args, "telemetry", None)
+    cfg = getattr(args, "config", None)
+    if full or profiles or tel or cfg:
+        a = analyze(args.pcap, profiles=profiles, full=full, telemetry=tel, config_path=cfg, include_intel=full)
+        if args.json:
+            from .api.server import analysis_json
+            payload = analysis_json(a, args.pcap)
+            if "crosstier" in a:
+                payload["crosstier"] = a["crosstier"]
+            if "reconcile" in a:
+                payload["reconcile"] = a["reconcile"]
+            payload["summary"] = summ
+            payload["full"] = full
+            print(json.dumps(payload, indent=2, default=str))
+            return
+        print(f"# {args.pcap} (profiles: {', '.join(a.get('profiles') or ['default'])})")
+        for i, sa in enumerate(a["sas"], 1):
+            r = sa["record"]
+            fails = [v for v in sa["verdicts"] if v.verdict == "FAIL"]
+            contras = [v for v in sa["verdicts"] if v.verdict == "CONTRADICTORY"]
+            passes = [v for v in sa["verdicts"] if v.verdict == "PASS"]
+            unks = [v for v in sa["verdicts"] if v.verdict in ("UNKNOWN", "NOT_OBSERVABLE")]
+            print(f"\n  SA {i}: {r.key()}  ({r.src} <-> {r.dst})  — "
+                  f"{len(fails)} FAIL, {len(contras)} CONTRADICTORY, {len(passes)} PASS, {len(unks)} UNKNOWN/N-OBS")
+            for v in fails:
+                print(f"    [FAIL/{v.severity}] {v.baseline} {v.rule_id}: {v.message or v.observed}")
+            for v in contras:
+                print(f"    [CONTRADICTORY/{v.severity}] {v.baseline} {v.rule_id}: {v.message or v.observed}")
+            if sa.get("known_vulnerabilities"):
+                kv = sa["known_vulnerabilities"]
+                for p in kv.get("products", []):
+                    ver_tag = f" v{p['version']}" if p.get("version") else ""
+                    print(f"    [INTEL] {p['implementation']}{ver_tag}: {p['counts'].get('total', 0)} CVEs "
+                          f"({p['counts'].get('kev', 0)} KEV, {p['counts'].get('version_filtered_out', 0)} filtered by version)")
+        if a.get("crosstier"):
+            print("\n  Cross-tier telemetry:")
+            for sa_key, cks in a["crosstier"].items():
+                for c in cks:
+                    print(f"    [{c['outcome'].upper()}] {sa_key} {c['attribute']}: {c['note']}")
+        if a.get("reconciles") or a.get("reconcile"):
+            for rec_info in (a.get("reconciles") or [a["reconcile"]]):
+                sa_tag = f" [SA {rec_info['sa']}]" if rec_info.get("sa") else ""
+                if rec_info.get("connection"):
+                    mism = [c for c in rec_info.get("comparisons", []) if c["outcome"] == "mismatch"]
+                    print(f"\n  Config reconcile{sa_tag} ({rec_info['connection']}): {len(mism)} mismatch(es)")
+                else:
+                    print(f"\n  Config reconcile{sa_tag} (unmatched): {rec_info.get('error')}")
+        return
     recs = build_records(args.pcap)
     if args.json:
         print(json.dumps({"summary": summ, "records": [r.to_dict() for r in recs]}, indent=2))
@@ -55,15 +105,16 @@ def cmd_export(args):
         at = ecs.timestamp(args.at)        # one assessment time for the whole export (and a clear error for a bad --at)
     except ValueError:
         raise InputError(f"--at {args.at!r} is neither an ISO 8601 time nor epoch seconds") from None
+    profiles = ["all"] if getattr(args, "full", False) else args.profile
     if args.format == "syslog":
-        lines = export.syslog_lines(args.pcap, args.profile, args.only_fail, at)
+        lines = export.syslog_lines(args.pcap, profiles, args.only_fail, at)
     elif args.format == "eve":
-        lines = export.eve_lines(args.pcap, args.profile, args.only_fail, at)
+        lines = export.eve_lines(args.pcap, profiles, args.only_fail, at)
     elif args.format == "zeek":
-        text = export.zeek_log(args.pcap, args.profile, args.only_fail, at)
+        text = export.zeek_log(args.pcap, profiles, args.only_fail, at)
         lines = text.splitlines() if text else []
     else:
-        docs = export.ecs_documents(args.pcap, args.profile, args.only_fail, at)
+        docs = export.ecs_documents(args.pcap, profiles, args.only_fail, at)
         lines = []
         for d in docs:
             if args.bulk_index:
@@ -149,8 +200,13 @@ def _version() -> str:
 
 
 def cmd_assess(args):
-    baselines = load_baselines(profiles=args.profile)
+    profiles = ["all"] if getattr(args, "full", False) else args.profile
+    baselines = load_baselines(profiles=profiles)
     recs = build_records(args.pcap)
+    ct_res = None
+    if getattr(args, "telemetry", None):
+        from .crosstier.crosstier import crosstier_records, load_telemetry
+        ct_res = crosstier_records(recs, load_telemetry(args.telemetry))
     all_v = []
     for r in recs:
         if not (getattr(r, "_ike", []) or getattr(r, "_esp", []) or getattr(r, "_ah", [])):
@@ -169,6 +225,11 @@ def cmd_assess(args):
                 print(f"          → {v.message}  [{v.severity}] — {v.authority.split(' - ')[0].split(',')[0]}")
     if args.json:
         print(json.dumps(all_v, indent=2))
+    elif ct_res:
+        print("\n# Cross-tier telemetry")
+        for sa_key, cks in ct_res.items():
+            for c in cks:
+                print(f"  [{c.outcome.upper()}] {sa_key} {c.attribute}: {c.note}")
     if getattr(args, "fail_on_findings", False) and any(v["verdict"] == "FAIL" for v in all_v):
         return 1
     return 0
@@ -180,7 +241,11 @@ def cmd_cbom(args):
 
 
 def cmd_report(args):
-    a = analyze(args.pcap)
+    a = analyze(args.pcap, profiles=getattr(args, "profile", None),
+                full=bool(getattr(args, "full", False)),
+                telemetry=getattr(args, "telemetry", None),
+                config_path=getattr(args, "config", None),
+                include_intel=True)
     if args.level in ("exec", "both"):
         print(executive_report(a))
     if args.level == "both":
@@ -188,20 +253,35 @@ def cmd_report(args):
     if args.level in ("tech", "both"):
         print(technical_report(a))
     print("\n" + _known_vulnerabilities_text(a))
+    if getattr(args, "api_llm", False):
+        from .api.server import analysis_json
+        from .explain.explain import as_text
+        exps = [sa["explanation"] for sa in analysis_json(a, args.pcap, api_llm=True)["sas"]]
+        used_api = any(e.get("rephrase_source") == "api" for e in exps)
+        hdr = ("## Plain-English Summary (with API rephrase)" if used_api else
+               "## Plain-English Summary (deterministic template; no hosted model available or accepted)")
+        print(f"\n{hdr}")
+        for e in exps:
+            print(as_text(e))
 
 
 def _known_vulnerabilities_text(a) -> str:
     """DEC-045: known vulnerabilities for the identified software, next to the rule verdicts (never a verdict)."""
     from .intel.lookup import known_vulnerabilities
-    out = ["## Known vulnerabilities (INFERRED: some version of the identified software)"]
-    for i, sa in enumerate(a["sas"], 1):
-        kv = known_vulnerabilities(sa["record"].findings)
+    kvs = [sa.get("known_vulnerabilities") or known_vulnerabilities(sa["record"].findings) for sa in a["sas"]]
+    has_ver = any(p.get("version") for kv in kvs for p in kv.get("products", []))
+    hdr = ("## Known vulnerabilities (INFERRED: filtered using endpoint version data where supplied)"
+           if has_ver else "## Known vulnerabilities (INFERRED: some version of the identified software)")
+    out = [hdr]
+    for i, kv in enumerate(kvs, 1):
         out.append(f"SA {i}: {kv['note']}")
         for p in kv["products"]:
             c = p["counts"]
             src = ", ".join(f"{k} {v}" for k, v in p["sources"].items())
-            out.append(f"  {p['implementation']} ({'/'.join(p['ends'])}): {c.get('total', 0)} known CVEs, "
-                       f"{c.get('kev', 0)} actively exploited (CISA KEV); sources: {src}")
+            ver = f" v{p['version']}" if p.get("version") else ""
+            filt = f", {c['version_filtered_out']} filtered outside version" if c.get("version_filtered_out") else ""
+            out.append(f"  {p['implementation']}{ver} ({'/'.join(p['ends'])}): {c.get('total', 0)} known CVEs, "
+                       f"{c.get('kev', 0)} actively exploited (CISA KEV{filt}); sources: {src}")
             for e in p["top"][:5]:
                 out.append(f"    {e['id']}  CVSS {e['cvss'] if e['cvss'] is not None else '-'}"
                            f"{'  KEV' if e['kev'] else ''}  [{e['match']}]  {e['description'][:110]}")
@@ -215,7 +295,11 @@ def cmd_dashboard(args):
 
 
 def cmd_pdf(args):
-    pdf_bytes = render_pdf(args.pcap, level=args.level, theme=args.theme)
+    pdf_bytes = render_pdf(args.pcap, level=args.level, theme=args.theme,
+                           profiles=getattr(args, "profile", None),
+                           full=bool(getattr(args, "full", False)),
+                           telemetry=getattr(args, "telemetry", None),
+                           config_path=getattr(args, "config", None))
     try:
         with open(args.out, "wb") as fh:
             fh.write(pdf_bytes)
@@ -641,18 +725,25 @@ def main(argv=None):
     a = sub.add_parser("analyze", help="build evidence records from a pcap")
     a.add_argument("pcap")
     a.add_argument("--json", action="store_true")
+    a.add_argument("--full", action="store_true", help="enable all strict profiles, live intel, and compliance verdicts")
+    a.add_argument("--profile", action="append", help="assess against an opt-in rules profile (e.g. cnsa2-ipsec, all)")
+    a.add_argument("--telemetry", metavar="FILE", help="T2 endpoint telemetry JSON/YAML for crosstier escalation and CVE version filtering")
+    a.add_argument("--config", metavar="FILE", help="IPsec configuration file for wire-vs-config reconciliation")
     a.set_defaults(func=cmd_analyze)
     s = sub.add_parser("assess", help="assess a pcap against named baselines")
     s.add_argument("pcap"); s.add_argument("--json", action="store_true")
     s.add_argument("--fail-on-findings", action="store_true",
                    help="exit 1 if any FAIL verdict is present (for CI/monitoring gates)")
-    s.add_argument("--profile", action="append", help="also assess against an opt-in rules profile (e.g. cnsa2-ipsec); repeatable")
+    s.add_argument("--profile", action="append", help="also assess against an opt-in rules profile (e.g. cnsa2-ipsec, or all); repeatable")
+    s.add_argument("--full", action="store_true", help="include all opt-in strict profiles alongside default baselines")
+    s.add_argument("--telemetry", metavar="FILE", help="T2 endpoint telemetry JSON/YAML for crosstier reconciliation")
     s.set_defaults(func=cmd_assess)
     xp = sub.add_parser("export", help="SIEM export: one event per verdict as Elastic ECS JSON, RFC 5424 syslog, a Zeek log or Suricata EVE-shaped JSON (files/stdout only)")
     xp.add_argument("pcap")
     xp.add_argument("--format", choices=["ecs", "syslog", "zeek", "eve"], default="ecs",
                     help="ecs = Elastic Common Schema JSON lines (default); zeek = Zeek TSV log tunnelscope.log; eve = Suricata EVE-shaped JSON lines")
-    xp.add_argument("--profile", action="append", help="also assess against an opt-in rules profile; repeatable")
+    xp.add_argument("--profile", action="append", help="also assess against an opt-in rules profile (or all); repeatable")
+    xp.add_argument("--full", action="store_true", help="export verdicts across all strict compliance profiles as well")
     xp.add_argument("--only-fail", action="store_true", help="export FAIL verdicts only")
     xp.add_argument("--at", metavar="TIME", help="assessment time, ISO 8601 or epoch seconds (default: now); for replays")
     xp.add_argument("--bulk-index", metavar="NAME", help="ecs only: Elasticsearch _bulk format into this index / data stream")
@@ -674,6 +765,11 @@ def main(argv=None):
     cb.set_defaults(func=cmd_cbom)
     rp = sub.add_parser("report", help="executive + technical report for a pcap")
     rp.add_argument("pcap"); rp.add_argument("--level", choices=["exec","tech","both"], default="both")
+    rp.add_argument("--full", action="store_true", help="include all strict profiles, live intel, and cross-tier context")
+    rp.add_argument("--profile", action="append", help="also assess against an opt-in rules profile; repeatable")
+    rp.add_argument("--telemetry", metavar="FILE", help="T2 endpoint telemetry JSON/YAML for crosstier reconciliation and version-filtered CVEs")
+    rp.add_argument("--config", metavar="FILE", help="IPsec configuration file for wire-vs-config reconciliation")
+    rp.add_argument("--api-llm", action="store_true", help="include masked hosted-model plain-English summary rephrasing")
     rp.set_defaults(func=cmd_report)
     db = sub.add_parser("dashboard", help="self-contained HTML dashboard")
     db.add_argument("pcap"); db.add_argument("-o", "--out", default="tunnelscope-dashboard.html")
@@ -683,6 +779,10 @@ def main(argv=None):
     pf.add_argument("-o", "--out", default="tunnelscope-report.pdf")
     pf.add_argument("--level", choices=list(VALID_LEVELS), default="both")
     pf.add_argument("--theme", choices=list(VALID_THEMES), default="editorial")
+    pf.add_argument("--full", action="store_true", help="include all strict compliance profiles in the dossier")
+    pf.add_argument("--profile", action="append", help="also include an opt-in rules profile; repeatable")
+    pf.add_argument("--telemetry", metavar="FILE", help="T2 endpoint telemetry JSON/YAML")
+    pf.add_argument("--config", metavar="FILE", help="IPsec configuration file for reconciliation")
     pf.set_defaults(func=cmd_pdf)
     ct = sub.add_parser("crosstier", help="reconcile T2 endpoint telemetry against passive findings (Stage 3, C5)")
     ct.add_argument("pcap"); ct.add_argument("telemetry", help="T2 telemetry file (JSON or key: value)")
