@@ -18,7 +18,12 @@ CVE_RE = re.compile(r"CVE-\d{4}-\d+", re.I)
 
 
 def test_zero_hardcoded_cve_ids_in_protograph_and_compiler():
-    for rel in ("tunnelscope/evidence/protograph.py", "tunnelscope/intel/compiler.py"):
+    for rel in (
+        "tunnelscope/evidence/protograph.py",
+        "tunnelscope/intel/compiler.py",
+        "tunnelscope/intel/dynamic_registry.py",
+        "tunnelscope/evidence/scanner.py",
+    ):
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert not CVE_RE.search(text), f"found hardcoded CVE ID in {rel}"
 
@@ -150,3 +155,109 @@ def test_structural_baseline_twin_roundtrip_and_anomaly(tmp_path):
     assert res["anomalous"] is True
     kinds = {a["kind"] for a in res["anomalies"]}
     assert "unseen_transition" in kinds and "out_of_envelope_size" in kinds
+
+
+def test_new_invariants_duplicate_frag_monotonic_nonce():
+    base = {
+        "frame": 1, "t": 10.0, "exchange": 34, "is_response": False, "is_initiator": True,
+        "message_id": 0, "isakmp_len": 464, "rspi": "0000000000000000",
+        "payloads": [33, 34, 40, 41], "ke_groups": [14], "ke_data": ["11" * 256], "notify_types": [],
+    }
+    # Duplicate singleton payload
+    dup = dict(base, payloads=[33, 34, 34, 40, 41])
+    assert "INV-DUPLICATE-PAYLOAD" in verify_ike_invariants([dup])["violated_invariants"]
+
+    # Out-of-bounds nonce
+    bad_nonce = dict(base, nonce_len=4)
+    assert "INV-NONCE-BOUNDS" in verify_ike_invariants([bad_nonce])["violated_invariants"]
+
+    # Pre-auth message_id skip (0 -> 5)
+    skip = dict(base, frame=2, t=10.1, exchange=35, message_id=5, rspi="1111111111111111", payloads=[46], sk_next=35)
+    assert "INV-MSGID-MONOTONIC" in verify_ike_invariants([base, skip])["violated_invariants"]
+
+    # Fragment flood (> 16 SKF fragments for same msg_id)
+    frags = [
+        {"frame": i + 2, "t": 10.1 + i * 0.01, "exchange": 43, "is_response": False, "is_initiator": True,
+         "message_id": 1, "isakmp_len": 1200 if i < 16 else 400, "rspi": "1111111111111111",
+         "payloads": [53], "sk_next": 53, "notify_types": []}
+        for i in range(18)
+    ]
+    init_resp = dict(base, frame=2, t=10.01, is_response=True, is_initiator=False, rspi="1111111111111111")
+    res_f = verify_ike_invariants([base, init_resp, *frags])
+    assert "INV-FRAG-FLOOD" in res_f["violated_invariants"]
+
+
+def test_dynamic_registry_sbom_vex_and_t1_t2_fusion(tmp_path, monkeypatch):
+    import json
+    from tunnelscope.evidence import scanner as sc
+    from tunnelscope.intel import dynamic_registry as dr
+
+    # 1. Dynamic product resolution via mocked NVD CPE API 2.0 (offline fallback safe)
+    reg = tmp_path / "reg.json"
+    monkeypatch.setenv("TUNNELSCOPE_NETWORK", "on")
+    monkeypatch.setattr(
+        dr.net,
+        "http_json",
+        lambda url, headers=None, timeout=15.0: {
+            "products": [{"cpe": {"cpeName": "cpe:2.3:a:acmevpn:gateway:2.1:*:*:*:*:*:*:*"}}]
+        },
+    )
+    resolved = dr.resolve_product_dynamically("AcmeVPN", registry_path=reg)
+    assert resolved is not None and resolved["cpe"] == ":acmevpn:gateway:" and resolved["source"] == "nvd_cpe_api"
+    # Second call hits cached local registry even offline
+    monkeypatch.setenv("TUNNELSCOPE_NETWORK", "off")
+    cached = dr.resolve_product_dynamically("AcmeVPN", registry_path=reg)
+    assert cached is not None and cached["source"] == "dynamic_registry"
+
+    # 2. End-to-end T0 + T1 (daemon crash log) + T2 (CycloneDX SBOM + OpenVEX) via scanner CLI
+    nvd_doc = {
+        "vulnerabilities": [
+            {"cve": {
+                "id": "CVE-2099-10001",
+                "descriptions": [{"lang": "en", "value": "Authentication bypass when CREATE_CHILD_SA runs before IKE_AUTH completes."}],
+                "weaknesses": [{"description": [{"value": "CWE-841"}]}],
+                "configurations": [{"nodes": [{"cpeMatch": [
+                    {"criteria": "cpe:2.3:a:acmevpn:gateway:*:*:*:*:*:*:*:*", "versionStartIncluding": "2.0", "versionEndExcluding": "2.5"}
+                ]}]}],
+            }},
+            {"cve": {
+                "id": "CVE-2099-10002",
+                "descriptions": [{"lang": "en", "value": "Buffer overflow in remote IKE daemon parser."}],
+                "weaknesses": [{"description": [{"value": "CWE-120"}]}],
+                "configurations": [{"nodes": [{"cpeMatch": [
+                    {"criteria": "cpe:2.3:a:acmevpn:gateway:*:*:*:*:*:*:*:*", "versionStartIncluding": "2.0", "versionEndExcluding": "2.5"}
+                ]}]}],
+            }},
+            {"cve": {
+                "id": "CVE-2099-10003",
+                "descriptions": [{"lang": "en", "value": "Old bug fixed before 2.0."}],
+                "configurations": [{"nodes": [{"cpeMatch": [
+                    {"criteria": "cpe:2.3:a:acmevpn:gateway:*:*:*:*:*:*:*:*", "versionEndExcluding": "2.0"}
+                ]}]}],
+            }},
+        ]
+    }
+    sbom_doc = {"components": [{"name": "gateway", "version": "2.2", "cpe": "cpe:2.3:a:acmevpn:gateway:2.2:*:*:*:*:*:*:*"}]}
+    vex_doc = {"statements": [{"vulnerability": {"name": "CVE-2099-10002"}, "status": "not_affected", "justification": "backported"}]}
+    p_cves = tmp_path / "nvd.json"
+    p_sbom = tmp_path / "sbom.json"
+    p_vex = tmp_path / "vex.json"
+    p_logs = tmp_path / "logs.jsonl"
+    p_cves.write_text(json.dumps(nvd_doc))
+    p_sbom.write_text(json.dumps(sbom_doc))
+    p_vex.write_text(json.dumps(vex_doc))
+    p_logs.write_text(json.dumps({"t": 0.5, "message": "charon segfault restarting daemon"}) + "\n")
+
+    res = sc.scan_capture(
+        ROOT / "testbed/captures/exploitlab/cve-2026-78135-live.pcap",
+        cves=sc._load_cves_json(p_cves),
+        log_events=sc._load_logs_jsonl(p_logs),
+        sbom_components=dr.parse_cyclonedx_sbom(sbom_doc),
+        vex_statuses=dr.parse_csaf_vex(vex_doc),
+    )
+    adv = res["sas"][0]["advisory_correlation"]
+    assert [x["id"] for x in adv["confirmed_crash_correlations"]] == ["CVE-2099-10001"]
+    assert {x["id"]: x["correlation"] for x in adv["not_affected_vex_or_version"]} == {
+        "CVE-2099-10002": "NOT_AFFECTED_VEX",
+        "CVE-2099-10003": "NOT_AFFECTED_VERSION",
+    }

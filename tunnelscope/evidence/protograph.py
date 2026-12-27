@@ -1,17 +1,17 @@
-"""Zero-hardcode RFC 7296/9242 IKEv2 invariant verifier and self-supervised Protocol Twin.
+"""Zero-hardcode RFC 7296/7383/9242/9370 IKEv2 invariant verifier and self-supervised Protocol Twin.
 
 Contains ZERO CVE IDs and ZERO vendor names. Every rule is a generic protocol law derived from
-RFC 7296 / RFC 7383 / RFC 9242 / RFC 3526 / RFC 5903 / RFC 8031, so known AND future/zero-day
-pre-auth IKEv2 vulnerabilities surface automatically as OBSERVED invariant violations.
+RFCs, so known AND future/zero-day pre-auth IKEv2 vulnerabilities surface automatically as
+OBSERVED invariant violations (with timestamps so T1 daemon logs can be correlated cleanly).
 
-Pairs with `tunnelscope.intel.compiler` to dynamically correlate any live or bundled CVE record
-against these invariants without editing Python or YAML rules.
+Pairs with `tunnelscope.intel.compiler` and `tunnelscope.intel.dynamic_registry`.
 """
 from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass
+from collections import Counter
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +34,10 @@ PL_SKF = 53
 KNOWN_PAYLOAD_MIN = 33
 KNOWN_PAYLOAD_MAX = 53
 
-# Error notify types that legitimately abort IKE_SA_INIT without returning SA/KE/Nonce (RFC 7296 §3.10.1)
+# Singleton payloads that must not repeat inside one IKE_SA_INIT message (RFC 7296 §1.2)
+INIT_SINGLETON_PAYLOADS = ((PL_SA, "SA"), (PL_KE, "KE"), (PL_NONCE, "Nonce"))
+
+# Error/cookie notify types that legitimately abort IKE_SA_INIT without SA/KE/Nonce (RFC 7296 §3.10.1)
 INIT_ABORT_NOTIFIES = {
     14,     # NO_PROPOSAL_CHOSEN
     17,     # INVALID_KE_PAYLOAD
@@ -47,7 +50,7 @@ INIT_ABORT_NOTIFIES = {
     16390,  # COOKIE
 }
 
-# Expected DH / ECDH / KEM KE-data byte lengths (RFC 3526, RFC 5903, RFC 8031, RFC 9370 / FIPS 203)
+# Expected DH / ECDH / Curve KE-data byte lengths (RFC 3526, RFC 5903, RFC 8031)
 EXPECTED_KE_BYTES: dict[int, int] = {
     1: 96,      # MODP-768
     2: 128,     # MODP-1024
@@ -63,7 +66,6 @@ EXPECTED_KE_BYTES: dict[int, int] = {
     31: 32,     # Curve25519
     32: 56,     # Curve448
 }
-# MODP groups where values 0, 1, or all-0xFF are algebraically degenerate
 MODP_GROUPS = {1, 2, 5, 14, 15, 16, 17, 18}
 
 
@@ -73,6 +75,7 @@ class InvariantViolation:
     status: str            # always "OBSERVED" for deterministic RFC violations
     severity: str          # "high" | "medium" | "low"
     frame: int | None
+    t: float | None
     exchange: int | None
     summary: str
     detail: str
@@ -105,6 +108,7 @@ def _ke_violations(p: dict[str, Any]) -> list[InvariantViolation]:
     groups = p.get("ke_groups") or []
     datas = p.get("ke_data") or []
     frame = p.get("frame")
+    ts = p.get("t")
     ex = p.get("exchange")
     for idx, raw_hex in enumerate(datas):
         if not isinstance(raw_hex, str) or not raw_hex:
@@ -121,6 +125,7 @@ def _ke_violations(p: dict[str, Any]) -> list[InvariantViolation]:
                 status="OBSERVED",
                 severity="high",
                 frame=frame,
+                t=ts,
                 exchange=ex,
                 summary="Key Exchange public value is all zero bytes",
                 detail="RFC 7296 §3.4 requires a non-degenerate group element; all-zero KE values trigger parser/math bugs.",
@@ -133,6 +138,7 @@ def _ke_violations(p: dict[str, Any]) -> list[InvariantViolation]:
                 status="OBSERVED",
                 severity="high",
                 frame=frame,
+                t=ts,
                 exchange=ex,
                 summary="Key Exchange public value repeats a single byte",
                 detail="Trivial constant KE value violates Diffie-Hellman group expectations.",
@@ -145,6 +151,7 @@ def _ke_violations(p: dict[str, Any]) -> list[InvariantViolation]:
                 status="OBSERVED",
                 severity="high",
                 frame=frame,
+                t=ts,
                 exchange=ex,
                 summary="MODP Key Exchange public value is <= 1",
                 detail="Degenerate subgroup element (0 or 1) violates Diffie-Hellman safety.",
@@ -158,6 +165,7 @@ def _ke_violations(p: dict[str, Any]) -> list[InvariantViolation]:
                 status="OBSERVED",
                 severity="high",
                 frame=frame,
+                t=ts,
                 exchange=ex,
                 summary=f"Key Exchange length mismatch for group {grp}: got {len(raw)} B, expected {expected} B",
                 detail="RFC 7296 §3.4 / group RFCs fix the exact public-value length; wrong lengths trigger buffer/assertion bugs.",
@@ -166,8 +174,8 @@ def _ke_violations(p: dict[str, Any]) -> list[InvariantViolation]:
     return out
 
 
-def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
-    """Verify generic RFC 7296/9242 invariants over one IKE SA's parsed packet list."""
+def verify_ike_invariants(ike_pkts: list[dict[str, Any]], *, max_frags_per_msg: int = 16) -> dict[str, Any]:
+    """Verify generic RFC 7296/7383/9242/9370 invariants over one IKE SA's parsed packet list."""
     if not ike_pkts:
         return {
             "checked": False,
@@ -181,15 +189,16 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
     ordered = sorted(ike_pkts, key=lambda p: (p.get("frame") or 0, p.get("t") or 0.0))
     violations: list[InvariantViolation] = []
 
-    # State progression: INIT -> INIT_DONE -> (INTERMEDIATE) -> AUTH_STARTED -> ESTABLISHED
     state = "INIT"
     init_req_seen = False
     init_resp_seen = False
     auth_req_seen = False
     auth_completed = False
-    # Track exact request signatures per (is_initiator, message_id)
     seen_reqs: dict[tuple[bool, int], tuple[Any, ...]] = {}
     seen_resps: dict[tuple[bool, int], tuple[Any, ...]] = {}
+    max_req_msgid: dict[bool, int] = {}
+    frag_counts: Counter[tuple[bool, bool, int]] = Counter()
+    frag_flood_reported: set[tuple[bool, bool, int]] = set()
 
     for p in ordered:
         ex = p.get("exchange")
@@ -197,9 +206,12 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
         is_init = bool(p.get("is_initiator", not is_resp))
         msg_id = p.get("message_id")
         frame = p.get("frame")
+        ts = p.get("t")
         pls = p.get("payloads") or []
         pl_set = set(pls)
+        pl_counts = Counter(pls)
         notifies = set(p.get("notify_types") or ())
+        is_frag = PL_SKF in pl_set
 
         # 1. Unknown exchange type
         if isinstance(ex, int) and ex not in KNOWN_EXCHANGES:
@@ -208,14 +220,32 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                 status="OBSERVED",
                 severity="medium",
                 frame=frame,
+                t=ts,
                 exchange=ex,
                 summary=f"Unknown or non-standard IKEv2 exchange type {ex}",
                 detail="Exchange type lies outside standard RFC 7296/9242/9370 types.",
                 evidence={"exchange": ex},
             ))
 
-        # 2. Message-ID invariants (RFC 7383 SKF fragments legitimately share message_id with varying lengths)
-        is_frag = PL_SKF in pl_set
+        # 2. Fragment flood check (RFC 7383 SKF)
+        if is_frag and isinstance(msg_id, int):
+            fkey = (is_init, is_resp, msg_id)
+            frag_counts[fkey] += 1
+            if frag_counts[fkey] > max_frags_per_msg and fkey not in frag_flood_reported:
+                frag_flood_reported.add(fkey)
+                violations.append(InvariantViolation(
+                    invariant="INV-FRAG-FLOOD",
+                    status="OBSERVED",
+                    severity="medium",
+                    frame=frame,
+                    t=ts,
+                    exchange=ex,
+                    summary=f"Excessive IKE fragment count ({frag_counts[fkey]}) for message_id={msg_id}",
+                    detail="Abnormal SKF fragmentation may indicate a reassembly exhaustion or crash attempt.",
+                    evidence={"message_id": msg_id, "fragment_count": frag_counts[fkey], "limit": max_frags_per_msg},
+                ))
+
+        # 3. Message-ID invariants (RFC 7383 SKF fragments legitimately share message_id)
         if isinstance(msg_id, int):
             key = (is_init, msg_id)
             sig = _pk_sig(p)
@@ -229,6 +259,7 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                         status="OBSERVED",
                         severity="medium",
                         frame=frame,
+                        t=ts,
                         exchange=ex,
                         summary=f"Conflicting duplicate message_id={msg_id} in same direction",
                         detail="Valid retransmissions are byte-identical; changed exchange/length/payloads indicate injection or state confusion.",
@@ -237,33 +268,65 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
             else:
                 table[key] = sig
 
-            if not is_resp and ex == EX_INIT and msg_id != 0:
-                violations.append(InvariantViolation(
-                    invariant="INV-MSGID-PROTOCOL",
-                    status="OBSERVED",
-                    severity="medium",
-                    frame=frame,
-                    exchange=ex,
-                    summary=f"IKE_SA_INIT request uses non-zero message_id={msg_id}",
-                    detail="RFC 7296 §2.2 mandates message_id 0 for IKE_SA_INIT.",
-                    evidence={"message_id": msg_id},
-                ))
+            if not is_resp:
+                if ex == EX_INIT and msg_id != 0:
+                    violations.append(InvariantViolation(
+                        invariant="INV-MSGID-PROTOCOL",
+                        status="OBSERVED",
+                        severity="medium",
+                        frame=frame,
+                        t=ts,
+                        exchange=ex,
+                        summary=f"IKE_SA_INIT request uses non-zero message_id={msg_id}",
+                        detail="RFC 7296 §2.2 mandates message_id 0 for IKE_SA_INIT.",
+                        evidence={"message_id": msg_id},
+                    ))
+                # Pre-auth monotonic message_id check (window size is 1 before auth completes)
+                if not auth_completed:
+                    prev_max = max_req_msgid.get(is_init)
+                    if (init_req_seen or auth_req_seen) and prev_max is not None and msg_id > prev_max + 1:
+                        violations.append(InvariantViolation(
+                            invariant="INV-MSGID-MONOTONIC",
+                            status="OBSERVED",
+                            severity="medium",
+                            frame=frame,
+                            t=ts,
+                            exchange=ex,
+                            summary=f"Pre-auth message_id jumped from {prev_max} to {msg_id}",
+                            detail="RFC 7296 §2.3 keeps message-ID window size 1 during initial exchanges; skipped IDs violate state sequencing.",
+                            evidence={"prev_msg_id": prev_max, "msg_id": msg_id},
+                        ))
+                    max_req_msgid[is_init] = max(prev_max, msg_id) if prev_max is not None else msg_id
 
-            # Unsolicited response (no prior request seen in opposite direction with same msg_id)
-            # Only flag when we actually observed the start of the exchange (init_req_seen)
             if is_resp and init_req_seen and ex != EX_INIT and (not is_init, msg_id) not in seen_reqs:
                 violations.append(InvariantViolation(
                     invariant="INV-EXCHANGE-ORDER",
                     status="OBSERVED",
                     severity="medium",
                     frame=frame,
+                    t=ts,
                     exchange=ex,
                     summary=f"Unsolicited response for message_id={msg_id} with no prior request",
                     detail="RFC 7296 §2.2 pairs every response with an outstanding request message_id.",
                     evidence={"message_id": msg_id, "exchange": ex},
                 ))
 
-        # 3. Responder SPI invariants
+        # 4. Optional nonce length bound when exposed by parser
+        nonce_len = p.get("nonce_len")
+        if isinstance(nonce_len, int) and (nonce_len < 16 or nonce_len > 256):
+            violations.append(InvariantViolation(
+                invariant="INV-NONCE-BOUNDS",
+                status="OBSERVED",
+                severity="high",
+                frame=frame,
+                t=ts,
+                exchange=ex,
+                summary=f"Nonce length {nonce_len} B outside RFC 7296 §3.9 bounds (16..256 B)",
+                detail="Out-of-range Nonce payloads violate RFC 7296 and can trigger length/buffer bugs.",
+                evidence={"nonce_len": nonce_len},
+            ))
+
+        # 5. Responder SPI invariants
         rspi = p.get("rspi")
         if ex == EX_INIT and not is_resp and isinstance(rspi, str) and not _is_zero_spi(rspi):
             violations.append(InvariantViolation(
@@ -271,6 +334,7 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                 status="OBSERVED",
                 severity="low",
                 frame=frame,
+                t=ts,
                 exchange=ex,
                 summary="Initial IKE_SA_INIT request carries a non-zero responder SPI",
                 detail="RFC 7296 §3.1 specifies responder SPI 0 in initial IKE_SA_INIT requests.",
@@ -282,13 +346,14 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                 status="OBSERVED",
                 severity="medium",
                 frame=frame,
+                t=ts,
                 exchange=ex,
                 summary=f"Post-INIT exchange {ex} carries zero responder SPI",
                 detail="Post-INIT exchanges must address an established responder SPI.",
                 evidence={"exchange": ex, "rspi": rspi},
             ))
 
-        # 4. Payload range check (non-private non-standard payload types)
+        # 6. Payload range check (non-private non-standard payload types)
         for pt in pls:
             if isinstance(pt, int) and (pt < KNOWN_PAYLOAD_MIN or (pt > KNOWN_PAYLOAD_MAX and pt < 128)):
                 violations.append(InvariantViolation(
@@ -296,13 +361,14 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                     status="OBSERVED",
                     severity="low",
                     frame=frame,
+                    t=ts,
                     exchange=ex,
                     summary=f"Unexpected IKEv2 payload type {pt}",
                     detail="Payload type is outside the IANA IKEv2 standardized range 33..53.",
                     evidence={"payload_type": pt, "exchange": ex},
                 ))
 
-        # 5. Exchange schema & state-machine transition rules
+        # 7. Exchange schema & state-machine transition rules
         if ex == EX_INIT:
             if not is_resp:
                 init_req_seen = True
@@ -310,19 +376,32 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                 init_resp_seen = True
                 if state == "INIT" and not (notifies & INIT_ABORT_NOTIFIES):
                     state = "INIT_DONE"
-            # Required SA/KE/Nonce triad (when payload list was parsed and not an error/cookie abort)
             if pls and not (is_resp and (notifies & INIT_ABORT_NOTIFIES)):
-                missing = [name for num, name in ((PL_SA, "SA"), (PL_KE, "KE"), (PL_NONCE, "Nonce")) if num not in pl_set]
+                missing = [name for num, name in INIT_SINGLETON_PAYLOADS if num not in pl_set]
                 if missing:
                     violations.append(InvariantViolation(
                         invariant="INV-INIT-SCHEMA",
                         status="OBSERVED",
                         severity="high",
                         frame=frame,
+                        t=ts,
                         exchange=ex,
                         summary=f"IKE_SA_INIT {'response' if is_resp else 'request'} missing required payload(s): {', '.join(missing)}",
                         detail="RFC 7296 §1.2 requires SA, KE, and Nonce in non-aborting IKE_SA_INIT messages.",
                         evidence={"missing": missing, "payloads": list(pls), "is_response": is_resp},
+                    ))
+                dups = [name for num, name in INIT_SINGLETON_PAYLOADS if pl_counts[num] > 1]
+                if dups:
+                    violations.append(InvariantViolation(
+                        invariant="INV-DUPLICATE-PAYLOAD",
+                        status="OBSERVED",
+                        severity="high",
+                        frame=frame,
+                        t=ts,
+                        exchange=ex,
+                        summary=f"Duplicate singleton payload(s) in IKE_SA_INIT: {', '.join(dups)}",
+                        detail="Repeated SA/KE/Nonce payloads inside one IKE_SA_INIT message can trigger parser confusion.",
+                        evidence={"duplicates": dups, "payloads": list(pls)},
                     ))
             violations.extend(_ke_violations(p))
 
@@ -333,6 +412,7 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                     status="OBSERVED",
                     severity="high",
                     frame=frame,
+                    t=ts,
                     exchange=ex,
                     summary="IKE_INTERMEDIATE appeared before IKE_SA_INIT completed",
                     detail="RFC 9242 permits IKE_INTERMEDIATE strictly between IKE_SA_INIT and IKE_AUTH.",
@@ -344,6 +424,7 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                     status="OBSERVED",
                     severity="high",
                     frame=frame,
+                    t=ts,
                     exchange=ex,
                     summary="IKE_INTERMEDIATE appeared after IKE_AUTH completed",
                     detail="RFC 9242 forbids IKE_INTERMEDIATE after initial authentication completes.",
@@ -357,6 +438,7 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                     status="OBSERVED",
                     severity="high",
                     frame=frame,
+                    t=ts,
                     exchange=ex,
                     summary="IKE_AUTH appeared without a preceding IKE_SA_INIT",
                     detail="RFC 7296 §1.2 requires IKE_SA_INIT before IKE_AUTH.",
@@ -375,6 +457,7 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                     status="OBSERVED",
                     severity="high",
                     frame=frame,
+                    t=ts,
                     exchange=ex,
                     summary="IKE_AUTH message lacks SK/SKF encrypted wrapper",
                     detail="RFC 7296 §1.2 mandates cryptographic protection for all IKE_AUTH payloads.",
@@ -388,6 +471,7 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                     status="OBSERVED",
                     severity="high",
                     frame=frame,
+                    t=ts,
                     exchange=ex,
                     summary="CREATE_CHILD_SA appeared before IKE_AUTH completed",
                     detail="RFC 7296 §1.3 permits CREATE_CHILD_SA only after initial authentication completes.",
@@ -401,6 +485,7 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                     status="OBSERVED",
                     severity="high",
                     frame=frame,
+                    t=ts,
                     exchange=ex,
                     summary="CREATE_CHILD_SA message lacks SK/SKF encrypted wrapper",
                     detail="RFC 7296 §1.3 requires CREATE_CHILD_SA payloads to be encrypted inside SK/SKF.",
@@ -414,6 +499,7 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                     status="OBSERVED",
                     severity="high",
                     frame=frame,
+                    t=ts,
                     exchange=ex,
                     summary="INFORMATIONAL exchange appeared before IKE_AUTH completed",
                     detail="RFC 7296 §1.4 forbids INFORMATIONAL exchanges before initial exchanges complete.",
@@ -427,6 +513,7 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                     status="OBSERVED",
                     severity="high",
                     frame=frame,
+                    t=ts,
                     exchange=ex,
                     summary="Post-auth INFORMATIONAL message lacks SK/SKF encrypted wrapper",
                     detail="RFC 7296 §1.4 mandates encrypted protection for INFORMATIONAL exchanges.",
@@ -440,6 +527,7 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
                     status="OBSERVED",
                     severity="high",
                     frame=frame,
+                    t=ts,
                     exchange=ex,
                     summary="IKE_FOLLOWUP_KE appeared before IKE_AUTH completed",
                     detail="RFC 9370 additional key-exchange follow-up occurs strictly after an established SA.",
@@ -454,7 +542,7 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]]) -> dict[str, Any]:
         "violated_invariants": inv_ids,
         "final_state": state,
         "note": (
-            "Generic RFC 7296/9242/9370 invariant check (zero hardcoded CVE IDs). "
+            "Generic RFC 7296/7383/9242/9370 invariant check (zero hardcoded CVE IDs). "
             "Violations are OBSERVED wire anomalies, never proof of a vulnerable daemon build."
         ),
     }
@@ -467,6 +555,8 @@ class StructuralBaseline:
     edges: list[str]
     len_bounds: dict[str, list[int]]   # key: "exch:resp" -> [min_len, max_len]
     samples: int
+    notify_sets: list[list[int]] = field(default_factory=list)
+    max_frags_seen: int = 0
 
     def save_json(self, path: str | Path) -> Path:
         dest = Path(path)
@@ -477,7 +567,13 @@ class StructuralBaseline:
     @classmethod
     def load_json(cls, path: str | Path) -> "StructuralBaseline":
         d = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls(edges=list(d["edges"]), len_bounds=dict(d["len_bounds"]), samples=int(d["samples"]))
+        return cls(
+            edges=list(d["edges"]),
+            len_bounds=dict(d["len_bounds"]),
+            samples=int(d["samples"]),
+            notify_sets=[list(x) for x in d.get("notify_sets", [])],
+            max_frags_seen=int(d.get("max_frags_seen", 0)),
+        )
 
 
 def _node_label(p: dict[str, Any]) -> str:
@@ -488,9 +584,11 @@ def _node_label(p: dict[str, Any]) -> str:
 
 
 def fit_structural_baseline(sa_ike_lists: list[list[dict[str, Any]]]) -> StructuralBaseline:
-    """Learn allowed transition edges and exchange size bounds from clean captures."""
+    """Learn allowed transition edges, exchange size bounds, notify sets, and fragment count."""
     edges: set[str] = set()
     lens: dict[str, list[int]] = {}
+    notify_sets: set[tuple[int, ...]] = set()
+    max_frags = 0
     samples = 0
     for ike in sa_ike_lists:
         if not ike:
@@ -498,6 +596,7 @@ def fit_structural_baseline(sa_ike_lists: list[list[dict[str, Any]]]) -> Structu
         samples += 1
         ordered = sorted(ike, key=lambda p: (p.get("frame") or 0, p.get("t") or 0.0))
         prev = "START"
+        frags: Counter[tuple[bool, bool, Any]] = Counter()
         for p in ordered:
             cur = _node_label(p)
             edges.add(f"{prev}->{cur}")
@@ -510,7 +609,20 @@ def fit_structural_baseline(sa_ike_lists: list[list[dict[str, Any]]]) -> Structu
                 else:
                     lens[lk][0] = min(lens[lk][0], sz)
                     lens[lk][1] = max(lens[lk][1], sz)
-    return StructuralBaseline(edges=sorted(edges), len_bounds=lens, samples=samples)
+            nt = sorted(set(int(x) for x in (p.get("notify_types") or ())))
+            if nt:
+                notify_sets.add(tuple(nt))
+            if PL_SKF in (p.get("payloads") or ()):
+                fk = (bool(p.get("is_initiator", not p.get("is_response"))), bool(p.get("is_response")), p.get("message_id"))
+                frags[fk] += 1
+                max_frags = max(max_frags, frags[fk])
+    return StructuralBaseline(
+        edges=sorted(edges),
+        len_bounds=lens,
+        samples=samples,
+        notify_sets=[list(x) for x in sorted(notify_sets)],
+        max_frags_seen=max_frags,
+    )
 
 
 def score_structural_deviation(
@@ -522,10 +634,12 @@ def score_structural_deviation(
 ) -> dict[str, Any]:
     """Compare one SA against a learned Protocol Twin baseline (status INFERRED)."""
     if not ike_pkts or baseline.samples == 0:
-        return {"checked": False, "anomalous": False, "anomalies": []}
+        return {"checked": False, "anomalous": False, "anomaly_count": 0, "anomalies": []}
     edge_set = set(baseline.edges)
+    known_notifies = {tuple(x) for x in baseline.notify_sets}
     ordered = sorted(ike_pkts, key=lambda p: (p.get("frame") or 0, p.get("t") or 0.0))
     anomalies: list[dict[str, Any]] = []
+    frags: Counter[tuple[bool, bool, Any]] = Counter()
     prev = "START"
     for p in ordered:
         cur = _node_label(p)
@@ -535,6 +649,7 @@ def score_structural_deviation(
                 "kind": "unseen_transition",
                 "status": "INFERRED",
                 "frame": p.get("frame"),
+                "t": p.get("t"),
                 "exchange": p.get("exchange"),
                 "edge": edge,
             })
@@ -550,10 +665,34 @@ def score_structural_deviation(
                     "kind": "out_of_envelope_size",
                     "status": "INFERRED",
                     "frame": p.get("frame"),
+                    "t": p.get("t"),
                     "exchange": p.get("exchange"),
                     "observed_len": sz,
                     "baseline_bounds": [lo, hi],
                     "allowed_max": hi + pad,
+                })
+        nt = tuple(sorted(set(int(x) for x in (p.get("notify_types") or ()))))
+        if nt and known_notifies and nt not in known_notifies:
+            anomalies.append({
+                "kind": "unseen_notify_set",
+                "status": "INFERRED",
+                "frame": p.get("frame"),
+                "t": p.get("t"),
+                "exchange": p.get("exchange"),
+                "notify_types": list(nt),
+            })
+        if PL_SKF in (p.get("payloads") or ()):
+            fk = (bool(p.get("is_initiator", not p.get("is_response"))), bool(p.get("is_response")), p.get("message_id"))
+            frags[fk] += 1
+            if baseline.max_frags_seen > 0 and frags[fk] > max(baseline.max_frags_seen * 2, baseline.max_frags_seen + 4):
+                anomalies.append({
+                    "kind": "fragment_count_spike",
+                    "status": "INFERRED",
+                    "frame": p.get("frame"),
+                    "t": p.get("t"),
+                    "exchange": p.get("exchange"),
+                    "fragment_count": frags[fk],
+                    "baseline_max": baseline.max_frags_seen,
                 })
     return {
         "checked": True,
