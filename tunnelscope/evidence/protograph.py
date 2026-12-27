@@ -4,7 +4,7 @@ Contains ZERO CVE IDs and ZERO vendor names. Every rule is a generic protocol la
 RFCs, so known AND future/zero-day pre-auth IKEv2 vulnerabilities surface automatically as
 OBSERVED invariant violations (with timestamps so T1 daemon logs can be correlated cleanly).
 
-Pairs with `tunnelscope.intel.compiler` and `tunnelscope.intel.dynamic_registry`.
+Pairs with the separate advisory compiler and dynamic product registry modules.
 """
 from __future__ import annotations
 

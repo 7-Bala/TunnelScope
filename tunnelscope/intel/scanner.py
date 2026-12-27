@@ -8,7 +8,7 @@ Runs:
   5. Optional T2 CycloneDX SBOM + CSAF/OpenVEX filtering (`--sbom sbom.json`, `--vex vex.json`)
 
 Usage:
-  .venv/bin/python -m tunnelscope.evidence.scanner <capture.pcap> [--baseline twin.json] \
+  .venv/bin/python -m tunnelscope.intel.scanner <capture.pcap> [--baseline twin.json] \
       [--cves cves.json] [--logs events.jsonl] [--sbom sbom.json] [--vex vex.json]
 """
 from __future__ import annotations
@@ -18,10 +18,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ..intel.compiler import correlate_advisories
-from ..intel.dynamic_registry import parse_csaf_vex, parse_cyclonedx_sbom
-from .extract import build_records
-from .protograph import StructuralBaseline, score_structural_deviation, verify_ike_invariants
+from ..evidence.extract import build_records
+from ..evidence.protograph import StructuralBaseline, score_structural_deviation, verify_ike_invariants
+from .compiler import correlate_advisories
+from .dynamic_registry import parse_csaf_vex, parse_cyclonedx_sbom
 
 
 def _load_cves_json(path: str | Path) -> list[dict[str, Any]]:

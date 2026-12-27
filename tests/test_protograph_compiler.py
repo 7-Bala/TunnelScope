@@ -22,7 +22,7 @@ def test_zero_hardcoded_cve_ids_in_protograph_and_compiler():
         "tunnelscope/evidence/protograph.py",
         "tunnelscope/intel/compiler.py",
         "tunnelscope/intel/dynamic_registry.py",
-        "tunnelscope/evidence/scanner.py",
+        "tunnelscope/intel/scanner.py",
     ):
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert not CVE_RE.search(text), f"found hardcoded CVE ID in {rel}"
@@ -189,7 +189,7 @@ def test_new_invariants_duplicate_frag_monotonic_nonce():
 
 def test_dynamic_registry_sbom_vex_and_t1_t2_fusion(tmp_path, monkeypatch):
     import json
-    from tunnelscope.evidence import scanner as sc
+    from tunnelscope.intel import scanner as sc
     from tunnelscope.intel import dynamic_registry as dr
 
     # 1. Dynamic product resolution via mocked NVD CPE API 2.0 (offline fallback safe)
