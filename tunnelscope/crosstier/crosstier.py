@@ -166,30 +166,100 @@ def apply_telemetry(rec: EvidenceRecord, telemetry: dict) -> list[CrossCheck]:
         _reconcile_pq(rec, telemetry["pq_key_exchange"], checks)
     if "tfc_padding_active" in telemetry:
         _reconcile_tfc(rec, telemetry["tfc_padding_active"], checks)
+    if "implementation" in telemetry and telemetry["implementation"]:
+        t2_impl = telemetry["implementation"]
+        if isinstance(t2_impl, str):
+            low = t2_impl.lower()
+            norm_name = ("strongSwan" if "strongswan" in low else
+                         "Libreswan" if "libreswan" in low else
+                         "MikroTik RouterOS" if ("mikrotik" in low or "routeros" in low) else
+                         "FortiGate" if ("fortigate" in low or "fortios" in low) else t2_impl)
+            t2_val = {"initiator": norm_name}
+        elif isinstance(t2_impl, dict):
+            t2_val = t2_impl
+        else:
+            t2_val = None
+        if t2_val:
+            f = rec.findings.get("implementation")
+            if _passive_absent(f):
+                rec.findings["implementation"] = Finding("implementation", Status.OBSERVED, Vantage.T2, _METHOD,
+                                                         value=t2_val, note="implementation supplied by T2 telemetry")
+                checks.append(CrossCheck("implementation", "escalation", None if f is None else f.value, t2_val,
+                                         f"T0/T1 could not identify implementation; T2 says {t2_val!r}"))
+            else:
+                conflicts = []
+                added_ends = []
+                merged = dict(f.value) if isinstance(f.value, dict) else {}
+                if isinstance(f.value, dict):
+                    for end, ev in t2_val.items():
+                        pv = f.value.get(end)
+                        if isinstance(pv, str) and isinstance(ev, str) and pv.strip().lower() != ev.strip().lower():
+                            conflicts.append(f"{end}: passive={pv!r} vs T2={ev!r}")
+                        elif pv is None and ev:
+                            merged[end] = ev
+                            added_ends.append(end)
+                if conflicts:
+                    rec.findings["implementation"] = Finding(
+                        "implementation", Status.CONTRADICTORY, Vantage.T2, _METHOD,
+                        value={"passive": f.value, "endpoint": t2_val},
+                        note="T2 telemetry disagrees with passive fingerprint: " + "; ".join(conflicts),
+                    )
+                    checks.append(CrossCheck("implementation", "contradiction", f.value, t2_val,
+                                             "T0/T1 vs T2 implementation mismatch (" + "; ".join(conflicts) + ")"))
+                elif added_ends:
+                    rec.findings["implementation"] = Finding(
+                        "implementation", f.status, Vantage.T2, _METHOD, value=merged,
+                        note=((f.note + " | " if f.note else "")
+                              + f"T2 supplied missing end(s): {', '.join(added_ends)}"),
+                    )
+                    checks.append(CrossCheck("implementation", "escalation", f.value, t2_val,
+                                             f"T2 supplied implementation for missing end(s) {', '.join(added_ends)}"))
+                else:
+                    checks.append(CrossCheck("implementation", "confirmation", f.value, t2_val,
+                                             f"T2 confirms implementation={t2_val!r}"))
+            if isinstance(t2_impl, str) and "implementation_version" not in telemetry and "version" not in telemetry:
+                import re as _re
+                if _re.search(r"\d+\.\d+", t2_impl):
+                    telemetry = {**telemetry, "implementation_version": {"initiator": t2_impl}}
+    ver = telemetry.get("implementation_version") or telemetry.get("version")
+    if ver:
+        rec.findings["implementation_version"] = Finding(
+            "implementation_version", Status.OBSERVED, Vantage.T2, _METHOD, value=ver,
+            note="software version supplied by T2 endpoint telemetry")
+        checks.append(CrossCheck("implementation_version", "escalation", None, ver,
+                                 f"T2 supplies software version {ver!r} for CVE filtering"))
     return checks
+
+
+_KNOWN_TEL_KEYS = _SCALAR | {"esp_cipher", "pq_key_exchange", "tfc_padding_active",
+                             "implementation", "implementation_version", "version"}
 
 
 def load_telemetry(path: str) -> dict:
     """Load a T2 telemetry file (JSON, or trivial key: value YAML)."""
-    text = open(path).read()
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
     if path.endswith(".json"):
-        return json.loads(text)
-    try:
-        import yaml
-        return yaml.safe_load(text)
-    except Exception:
-        # minimal key: value fallback so YAML is optional
-        out = {}
-        for line in text.splitlines():
-            line = line.split("#", 1)[0].strip()
-            if not line or ":" not in line:
-                continue
-            k, v = (x.strip() for x in line.split(":", 1))
-            if v.lower() in ("true", "false"):
-                out[k] = v.lower() == "true"
-            elif v:
-                out[k] = v
-        return out
+        data = json.loads(text)
+    else:
+        try:
+            import yaml
+            data = yaml.safe_load(text)
+        except Exception:
+            # minimal key: value fallback so YAML is optional
+            data = {}
+            for line in text.splitlines():
+                line = line.split("#", 1)[0].strip()
+                if not line or ":" not in line:
+                    continue
+                k, v = (x.strip() for x in line.split(":", 1))
+                if v.lower() in ("true", "false"):
+                    data[k] = v.lower() == "true"
+                elif v:
+                    data[k] = v
+    if not isinstance(data, dict):
+        raise ValueError(f"telemetry file {path!r} must contain a mapping/object, got {type(data).__name__}")
+    return data
 
 
 def crosstier_records(recs: list[EvidenceRecord], telemetry: dict) -> dict:
@@ -197,7 +267,10 @@ def crosstier_records(recs: list[EvidenceRecord], telemetry: dict) -> dict:
     SA block (applied to the sole IKE-bearing record) or keyed by initiator SPI."""
     ike_recs = [r for r in recs if getattr(r, "_ike", [])]
     results = {}
-    if telemetry and all(isinstance(v, dict) for v in telemetry.values()):
+    is_spi_map = (bool(telemetry)
+                  and all(isinstance(v, dict) for v in telemetry.values())
+                  and not any(k in _KNOWN_TEL_KEYS for k in telemetry))
+    if is_spi_map:
         by_spi = {r.ike_spi_i: r for r in ike_recs}
         for spi, tel in telemetry.items():
             r = by_spi.get(spi) or (ike_recs[0] if len(ike_recs) == 1 else None)

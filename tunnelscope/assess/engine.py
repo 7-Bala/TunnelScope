@@ -116,14 +116,72 @@ def available_profiles(rules_dir: str = RULES_DIR) -> list[str]:
     return sorted(os.path.splitext(os.path.basename(f))[0] for f in glob.glob(os.path.join(rules_dir, "profiles", "*.yaml")))
 
 
+_IKEV1_BASELINE = {
+    "baseline": "RFC-9395-IKEv1",
+    "authority": "RFC 9395 - Deprecation of IKEv1 and Obsoleted Algorithms, with RFC 8247 cryptographic requirements",
+    "url": "https://www.rfc-editor.org/rfc/rfc9395.html",
+    "rules": [
+        {
+            "id": "RFC9395-IKEV1-ENCR",
+            "applies_to_ike_version": "IKEv1",
+            "title": "IKEv1 encryption must not rely on weak/legacy ciphers (DES, 3DES)",
+            "attribute": "ike_encr",
+            "assert": {"op": "matches_any", "value": ["AES-GCM", "AES-CBC", "AES-CTR", "AES-CCM", "ChaCha20"]},
+            "severity": "medium",
+            "fail_message": "IKEv1 negotiated a non-AES legacy cipher (such as DES or 3DES)",
+            "section": "RFC 9395 1; RFC 8247 2.1",
+            "page": "rfc8247:6,7; rfc9395:1",
+            "source": ["rfc8247", "rfc9395"],
+            "quote": [
+                "IKEv1 has been moved to Historic status.",
+                "ENCR_DES can be brute-forced using off-the-shelf hardware.",
+                "ENCR_3DES has been downgraded from RFC 4307 MUST- to MAY.",
+            ],
+            "note": "Checks Phase-1 SA encryption on IKEv1 sessions where RFC 8247 IKEv2-only rules do not apply.",
+        },
+        {
+            "id": "RFC9395-IKEV1-PRF",
+            "applies_to_ike_version": "IKEv1",
+            "title": "IKEv1 hash/PRF must not rely on MD5 or SHA-1",
+            "attribute": "ike_prf",
+            "assert": {"op": "in", "value": ["PRF-HMAC-SHA2-256", "PRF-HMAC-SHA2-384", "PRF-HMAC-SHA2-512", "PRF-AES128-XCBC", "PRF-AES128-CMAC"]},
+            "severity": "medium",
+            "fail_message": "IKEv1 negotiated a legacy hash/PRF algorithm (HMAC-MD5 or HMAC-SHA-1)",
+            "section": "RFC 8247 2.2; RFC 9395 1",
+            "page": "rfc8247:8; rfc9395:1",
+            "source": ["rfc8247", "rfc9395"],
+            "quote": [
+                "Internet Key Exchange Version 1 (IKEv1) has been deprecated, and RFCs 2407, 2408, and 2409 have been moved to Historic status.",
+                "PRF_HMAC_MD5 has been downgraded from MAY in RFC 4307 to MUST NOT.",
+                "PRF_HMAC_SHA1 has been downgraded from MUST in RFC 4307 to MUST-",
+            ],
+            "note": "Checks Phase-1 SA hash/PRF on IKEv1 sessions against SHA-2 / AES-PRF algorithms.",
+        },
+        {
+            "id": "RFC9395-IKEV1-DH",
+            "applies_to_ike_version": "IKEv1",
+            "title": "IKEv1 key exchange must not use discouraged DH groups (1, 2, 5, 22, 23, 24)",
+            "attribute": "ike_dh_group",
+            "assert": {"op": "dh_group_not_in", "value": [1, 2, 5, 22, 23, 24]},
+            "severity": "high",
+            "fail_message": "IKEv1 negotiated a discouraged key-exchange group (such as MODP-768, MODP-1024, or MODP-1536)",
+            "section": "RFC 8247 2.4; RFC 9395 1",
+            "page": "rfc8247:10; rfc9395:1",
+            "source": ["rfc8247", "rfc9395"],
+            "quote": [
+                "Group 5 or the 1536-bit MODP Group has been downgraded from MAY in RFC 4307 to SHOULD NOT.",
+                "Group 2 or the 1024-bit MODP Group has been downgraded from MUST- in RFC 4307 to SHOULD NOT.",
+                "Group 1 or the 768-bit MODP Group was not mentioned in RFC 4307 and",
+            ],
+            "note": "Checks Phase-1 SA DH group on IKEv1 sessions so MODP-1024 and MODP-1536 fail even outside DISA Group 16 policy.",
+        },
+    ],
+}
+
+
 def load_baselines(rules_dir: str = RULES_DIR, profiles: list[str] | None = None) -> list[dict]:
     out = []
     files = sorted(glob.glob(os.path.join(rules_dir, "*.yaml")))
-    for name in profiles or []:
-        path = os.path.join(rules_dir, "profiles", f"{name}.yaml")
-        if not os.path.isfile(path):
-            raise DependencyError(f"unknown rules profile {name!r}; available: {', '.join(available_profiles(rules_dir)) or 'none'}")
-        files.append(path)
     for f in files:
         with open(f) as fh:
             out.append(yaml.safe_load(fh))
@@ -133,6 +191,24 @@ def load_baselines(rules_dir: str = RULES_DIR, profiles: list[str] | None = None
         raise DependencyError(
             f"no baselines found in {os.path.abspath(rules_dir)}: refusing to assess against nothing "
             "(reinstall TunnelScope, or point TUNNELSCOPE_RULES_DIR at a rules directory)")
+    expanded: list[str] = []
+    want_ikev1 = False
+    for name in profiles or []:
+        if name == "all":
+            want_ikev1 = True
+            expanded.extend(p for p in available_profiles(rules_dir) if p not in expanded)
+        elif name == "rfc9395-ikev1":
+            want_ikev1 = True
+        elif name not in expanded:
+            expanded.append(name)
+    for name in expanded:
+        path = os.path.join(rules_dir, "profiles", f"{name}.yaml")
+        if not os.path.isfile(path):
+            raise DependencyError(f"unknown rules profile {name!r}; available: {', '.join(available_profiles(rules_dir)) or 'none'}")
+        with open(path) as fh:
+            out.append(yaml.safe_load(fh))
+    if want_ikev1:
+        out.append(_IKEV1_BASELINE)
     return out
 
 

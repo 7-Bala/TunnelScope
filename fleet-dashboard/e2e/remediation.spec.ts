@@ -70,7 +70,7 @@ async function mockEngine(page: Page, engine: Engine): Promise<Seen> {
 async function openPane(page: Page) {
   await page.goto("/")
   await page.locator("input[type=file]").setInputFiles(CAPTURE)
-  await page.locator("[data-state][aria-expanded]").first().click()
+  await page.locator('[data-slot="collapsible-trigger"][aria-expanded]').first().click()
   await page.getByRole("tab", { name: /Verdicts/ }).click()
   await page.getByRole("button", { name: `Propose fix for ${RULE}` }).click()
   const pane = page.getByTestId(`remediation-pane-${RULE}`)
@@ -292,7 +292,7 @@ for (const vp of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
         await page.goto("/")
         await page.locator("input[type=file]").setInputFiles(CAPTURE)
         await page.getByRole("button", { name: "I agree" }).click()          // the terms dialog opens on the upload, not on load
-        await page.locator("[data-state][aria-expanded]").first().click()
+        await page.locator('[data-slot="collapsible-trigger"][aria-expanded]').first().click()
         await page.getByRole("tab", { name: /Verdicts/ }).click()
         await expect(page.getByRole("button", { name: `Propose fix for ${RULE}` })).toHaveCount(0)
         await page.getByRole("button", { name: `Why fixing is off for ${RULE}` }).click()
@@ -483,7 +483,7 @@ for (const vp of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
         const seen = await mockEngine(page, { apply: APPLY_CONFIRMED })
         await page.goto("/")
         await page.locator("input[type=file]").setInputFiles(CAPTURE)
-        await page.locator("[data-state][aria-expanded]").first().click()
+        await page.locator('[data-slot="collapsible-trigger"][aria-expanded]').first().click()
         await page.getByRole("tab", { name: /Verdicts/ }).click()
         const pressOn = async (label: string) => {
           // real keyboard navigation: Tab until the control has focus

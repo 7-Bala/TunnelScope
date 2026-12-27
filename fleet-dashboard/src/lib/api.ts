@@ -677,10 +677,13 @@ export async function downloadPdfReport(
   try {
     const blob = await res.blob()
     url = URL.createObjectURL(blob)
+    const disp = res.headers.get("Content-Disposition") || ""
+    const m = /filename="([^"]+)"/i.exec(disp)
     const cleanStem = filename.replace(/\.[^/.]+$/, "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "tunnelscope"
+    const suffix = level === "exec" ? "-non-technical" : level === "tech" ? "-technical" : ""
     const a = document.createElement("a")
     a.href = url
-    a.download = `${cleanStem}-tunnelscope.pdf`
+    a.download = m ? m[1] : `${cleanStem}-tunnelscope${suffix}.pdf`
     document.body.appendChild(a)
     a.click()
     a.remove()

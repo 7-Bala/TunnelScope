@@ -44,7 +44,15 @@ class Collector:
         except (OSError, ValueError):
             return self._quarantine(p, "not JSON")
         site = rep.get("site") if isinstance(rep, dict) else None
-        if not isinstance(site, str) or not all(c.isalnum() or c in "-_." for c in site) or not site:
+        if (
+            not isinstance(site, str)
+            or not site
+            or site in (".", "..")
+            or ".." in site
+            or site.startswith(".")
+            or site.endswith(".")
+            or not all(c.isalnum() or c in "-_." for c in site)
+        ):
             return self._quarantine(p, "no valid site name")
         kf = self.keys / f"{site}.key"
         if not kf.is_file():

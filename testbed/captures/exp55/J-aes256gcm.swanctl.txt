@@ -1,0 +1,11 @@
+e55b: #5, ESTABLISHED, IKEv2, f3146597294dc5e5_i* f3ba917d40e3e1f6_r
+  local  'a-e55b' @ 10.10.1.20[4500]
+  remote 'b-e55b' @ 10.10.2.20[4500]
+  AES_CBC-256/HMAC_SHA2_384_192/PRF_HMAC_SHA2_384/MODP_3072
+  established 0s ago, rekeying in 13823s
+  e55b: #5, reqid 1, INSTALLED, TUNNEL, ESP:AES_GCM_16-256
+    installed 0s ago, expires in 7200s
+    in  c50257bb,      0 bytes,     0 packets
+    out c4f53770,      0 bytes,     0 packets
+    local  10.10.1.0/24
+    remote 10.10.2.0/24

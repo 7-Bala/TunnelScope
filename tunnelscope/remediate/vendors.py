@@ -137,8 +137,8 @@ NO_TEMPLATE: dict[str, dict[str, str]] = {"libreswan": {}, "mikrotik": {"DST-PQ-
 
 def vendor_plan(rule_id: str, vendor: str, observed=None, detailed: bool = False) -> dict | None:
     """The plan for `rule_id` on `vendor`, or None when TunnelScope has no plan for the rule at all."""
-    from .plan import REMEDIATION
-    base = REMEDIATION.get(rule_id)
+    from .plan import EXTRA_REMEDIATION, REMEDIATION
+    base = REMEDIATION.get(rule_id) or EXTRA_REMEDIATION.get(rule_id)
     if not base:
         return None
     t = TEMPLATES[vendor].get(rule_id)

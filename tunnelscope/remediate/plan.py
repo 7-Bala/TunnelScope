@@ -553,6 +553,60 @@ REMEDIATION = {
 }
 
 
+# Advisory remediation entries for opt-in / historic-protocol rules (kept separate from REMEDIATION
+# so EXP-50's pinned base-rule hashes remain exact).
+EXTRA_REMEDIATION: dict[str, dict] = {
+    "RFC9395-IKEV1-ENCR": {
+        "change": "Upgrade legacy IKEv1 cipher to AES and move to IKEv2",
+        "commands": ["under `connections.<name>` in swanctl.conf, set `version = 2` and `proposals = aes256gcm16-prfsha384-modp4096`", "swanctl --load-all"],
+        "auto_applicable": False,
+        "problem_analysis": "IKEv1 Phase-1 SA negotiated a weak/legacy encryption cipher (DES or 3DES).",
+        "cryptographic_risk": "DES/3DES on historic IKEv1 exposes session negotiation to brute-force and Sweet32 block-size attacks.",
+        "proposed_strategy": "Replace DES/3DES with AES-256 and migrate the peer configuration from IKEv1 to IKEv2.",
+        "config_diff": "- version = 1\n- proposals = 3des-sha1-modp1024\n+ version = 2\n+ proposals = aes256gcm16-prfsha384-modp4096",
+        "rollback_strategy": "Restore the previous IKEv1 proposal configuration if legacy peer lacks IKEv2/AES support.",
+        "is_software_patch": False,
+        "runbook": [
+            "1. Replace legacy IKEv1 cipher (des/3des) with aes256 or aes256gcm16.",
+            "2. Migrate connection from version = 1 (Main/Aggressive Mode) to IKEv2 (version = 2).",
+        ],
+        "exec_commands": [],
+    },
+    "RFC9395-IKEV1-PRF": {
+        "change": "Upgrade IKEv1 hash/PRF off MD5/SHA-1 and move to IKEv2",
+        "commands": ["under `connections.<name>` in swanctl.conf, set `version = 2` and `proposals = aes256-sha384-prfsha384-ecp384`", "swanctl --load-all"],
+        "auto_applicable": False,
+        "problem_analysis": "IKEv1 Phase-1 SA negotiated HMAC-MD5 or HMAC-SHA-1.",
+        "cryptographic_risk": "MD5 and SHA-1 are deprecated for key derivation and authentication integrity.",
+        "proposed_strategy": "Upgrade hash/PRF to SHA-256 or SHA-384 and migrate the connection to IKEv2.",
+        "config_diff": "- proposals = aes128-sha1-modp1024\n+ version = 2\n+ proposals = aes256-sha384-ecp384",
+        "rollback_strategy": "Restore previous IKEv1 proposal if remote gateway is not upgraded.",
+        "is_software_patch": False,
+        "runbook": [
+            "1. Remove md5 and sha1 from IKE Phase-1 proposals; select sha256 or sha384.",
+            "2. Migrate the connection to IKEv2 (version = 2).",
+        ],
+        "exec_commands": [],
+    },
+    "RFC9395-IKEV1-DH": {
+        "change": "Raise IKEv1 DH group (>= 14) and move to IKEv2",
+        "commands": ["under `connections.<name>` in swanctl.conf, set `version = 2` and `proposals = aes256-sha384-prfsha384-modp4096`", "swanctl --load-all"],
+        "auto_applicable": False,
+        "problem_analysis": "IKEv1 Phase-1 SA negotiated a weak Diffie-Hellman group (Group 1, 2, 5, or 22-24).",
+        "cryptographic_risk": "Small MODP/DSA groups (768/1024/1536-bit) are feasible for well-resourced Logjam-style precomputation.",
+        "proposed_strategy": "Raise DH group to ECP-384 / MODP-2048+ and migrate the tunnel to IKEv2.",
+        "config_diff": "- proposals = aes128-sha1-modp1024\n+ version = 2\n+ proposals = aes256-sha384-modp4096",
+        "rollback_strategy": "Restore previous DH group setting if peer lacks strong group support.",
+        "is_software_patch": False,
+        "runbook": [
+            "1. Remove modp768, modp1024, and modp1536 from IKE proposals; require ecp384 or modp4096.",
+            "2. Migrate connection to IKEv2 (version = 2).",
+        ],
+        "exec_commands": [],
+    },
+}
+
+
 def plan_for(rule_id: str, observed=None, include_exec: bool = False, detailed: bool = False, vendor: str | None = None) -> dict | None:
     """Return a deterministic remediation plan for `rule_id`, or None if unknown.
 
@@ -565,7 +619,7 @@ def plan_for(rule_id: str, observed=None, include_exec: bool = False, detailed: 
         return None
     if vendor not in (None, "strongswan"):
         return vendor_plan(rule_id, vendor, observed=observed, detailed=detailed)
-    entry = REMEDIATION.get(rule_id)
+    entry = REMEDIATION.get(rule_id) or EXTRA_REMEDIATION.get(rule_id)
     if not entry:
         return None
     res = {

@@ -1,0 +1,1 @@
+qdisc netem 8007: root refcnt 11 limit 120 rate 40Mbit

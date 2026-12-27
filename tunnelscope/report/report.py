@@ -24,18 +24,59 @@ _VMARK = {"PASS": "PASS", "FAIL": "FAIL", "UNKNOWN": "unknown",
           "NOT_OBSERVABLE": "not observable", "CONTRADICTORY": "CONTRADICTORY"}
 
 
-def analyze(pcap: str) -> dict:
-    baselines = load_baselines()
+def analyze(pcap: str, profiles: list[str] | None = None, full: bool = False,
+            telemetry: dict | str | None = None, config_path: str | None = None,
+            include_intel: bool = False) -> dict:
+    eff_profiles = ["all"] if full else profiles
+    if full:
+        include_intel = True
+    baselines = load_baselines(profiles=eff_profiles)
     recs = [r for r in build_records(pcap) if getattr(r, "_ike", []) or getattr(r, "_esp", []) or getattr(r, "_ah", [])]
+    crosstier = None
+    if telemetry is not None:
+        from ..crosstier.crosstier import crosstier_records, load_telemetry
+        tel = load_telemetry(telemetry) if isinstance(telemetry, str) else telemetry
+        crosstier = crosstier_records(recs, tel)
+    reconcile_info = None
+    reconciles: list[dict] = []
+    if config_path:
+        from ..config import parse_file
+        from ..config.reconcile import as_dicts, pick_tunnel, reconcile
+        cfg = parse_file(config_path)
+        ike_recs = [r for r in recs if getattr(r, "_ike", [])]
+        if not ike_recs:
+            reconcile_info = {"connection": None, "error": "no IKE SA visible to reconcile against config", "comparisons": []}
+        elif cfg.get("tunnels"):
+            for r in ike_recs:
+                tun, why = pick_tunnel(cfg["tunnels"], r, None)
+                if tun is not None:
+                    reconciles.append({"sa": r.key(), "connection": tun["name"], "comparisons": as_dicts(reconcile(tun, r))})
+                else:
+                    reconciles.append({"sa": r.key(), "connection": None, "error": why, "comparisons": []})
+            reconcile_info = {k: v for k, v in reconciles[0].items() if k != "sa"}
     out = []
+    intel_fn = None
+    if include_intel:
+        from ..intel.lookup import known_vulnerabilities
+        intel_fn = known_vulnerabilities
     for r in recs:
         verdicts = assess_record(r, baselines)
-        out.append({"record": r, "verdicts": verdicts,
-                    "risk": assess_risk(r, verdicts),
-                    "scores": score_record(verdicts),
-                    "sensitivity": score_sensitivity(verdicts)})
+        sa = {"record": r, "verdicts": verdicts,
+              "risk": assess_risk(r, verdicts),
+              "scores": score_record(verdicts),
+              "sensitivity": score_sensitivity(verdicts)}
+        if intel_fn is not None:
+            sa["known_vulnerabilities"] = intel_fn(r.findings)
+        out.append(sa)
     cbom = build_cbom(recs, source=pcap)
-    return {"pcap": pcap, "sas": out, "cbom": cbom}
+    res = {"pcap": pcap, "sas": out, "cbom": cbom, "full": bool(full), "profiles": eff_profiles or []}
+    if crosstier is not None:
+        res["crosstier"] = {sa: [c.__dict__ for c in cks] for sa, cks in crosstier.items()}
+    if reconcile_info is not None:
+        res["reconcile"] = reconcile_info
+    if reconciles:
+        res["reconciles"] = reconciles
+    return res
 
 
 def executive_report(a: dict) -> str:
@@ -82,6 +123,20 @@ def executive_report(a: dict) -> str:
             L.append(f"- **⚠ {len(contra)} contradiction(s)** between evidence surfaces — see technical report.")
         L.append("")
     L += executive_lines(load_context("india"), [v for sa in a["sas"] for v in sa["verdicts"]])
+    if a.get("profiles"):
+        L.append(f"- **Active profiles:** {', '.join(a['profiles'])}")
+    if a.get("crosstier"):
+        ct_all = [c for cks in a["crosstier"].values() for c in cks]
+        ct_contra = sum(1 for c in ct_all if c.get("outcome") == "contradiction")
+        ct_esc = sum(1 for c in ct_all if c.get("outcome") == "escalation")
+        L.append(f"- **Cross-tier telemetry:** {len(ct_all)} check(s) ({ct_contra} contradiction(s), {ct_esc} escalation(s))")
+    if a.get("reconciles") or a.get("reconcile"):
+        items = a.get("reconciles") or [a["reconcile"]]
+        for rec in items:
+            mism = [c for c in rec.get("comparisons", []) if c.get("outcome") == "mismatch"]
+            sa_tag = f" [SA {rec['sa']}]" if rec.get("sa") else ""
+            L.append(f"- **Config reconciliation{sa_tag} ({rec.get('connection') or 'unmatched'}):** "
+                     + (f"{len(mism)} mismatch(es)" if rec.get("connection") else str(rec.get("error"))))
     L += ["---", "_Findings are labelled observed / inferred / not-observable. "
           "The tool reports only what the capture supports; absence of evidence is never scored as compliance._"]
     return "\n".join(L)
@@ -115,6 +170,32 @@ def technical_report(a: dict) -> str:
             L.append(f"- **{b}:** {'not assessable' if s['score'] is None else str(s['score'])+'/100'} "
                      f"— {s['note']}")
         L += ["", "> Authorities: " + "; ".join(sorted({v.authority for v in sa["verdicts"]})), ""]
+        if sa.get("known_vulnerabilities") and sa["known_vulnerabilities"].get("products"):
+            L += ["### Known vulnerabilities (advisory)", ""]
+            for p in sa["known_vulnerabilities"]["products"]:
+                c = p.get("counts", {})
+                ver_tag = f" v{p['version']}" if p.get("version") else ""
+                filt = f", {c['version_filtered_out']} filtered outside version" if c.get("version_filtered_out") else ""
+                L.append(f"- **{p['implementation']}{ver_tag}:** {c.get('total', 0)} CVEs "
+                         f"({c.get('kev', 0)} KEV{filt})")
+            L.append("")
+    if a.get("crosstier"):
+        L += ["## Cross-tier reconciliation (T0/T1 vs T2)", ""]
+        for sa_key, cks in a["crosstier"].items():
+            for c in cks:
+                L.append(f"- `{sa_key}` **{c['attribute']}** [{c['outcome']}]: {c['note']}")
+        L.append("")
+    if a.get("reconciles") or a.get("reconcile"):
+        L += ["## Config reconciliation", ""]
+        items = a.get("reconciles") or [a["reconcile"]]
+        for rec in items:
+            sa_tag = f" (`{rec['sa']}`)" if rec.get("sa") else ""
+            if rec.get("connection"):
+                mism = [c for c in rec.get("comparisons", []) if c.get("outcome") == "mismatch"]
+                L.append(f"- Connection **{rec['connection']}**{sa_tag}: {len(mism)} mismatch(es)")
+            else:
+                L.append(f"- Unmatched{sa_tag}: {rec.get('error')}")
+        L.append("")
     L += technical_lines(load_context("india"), [v for sa in a["sas"] for v in sa["verdicts"]])
     L += ["## Cryptographic Bill of Materials (CycloneDX 1.6)", "",
           "```json", "", "(emit with `tunnelscope cbom <pcap>`)", "```"]

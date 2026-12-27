@@ -151,7 +151,8 @@ async function handleFiles(files) {{
 </script></body></html>"""
 
 
-def analysis_json(a: dict, source: str, anomalies: list[dict] | None = None) -> dict:
+def analysis_json(a: dict, source: str, anomalies: list[dict] | None = None,
+                  api_llm: bool | None = None) -> dict:
     """Structured, JSON-safe view of report.analyze() for the React dashboard
     (T-060). Same data the HTML fragment renders, so the two never disagree."""
     summary = a["cbom"]["tunnelscope_sa_summary"]
@@ -182,11 +183,22 @@ def analysis_json(a: dict, source: str, anomalies: list[dict] | None = None) -> 
         })
         sas[-1]["anomaly"] = anomalies[i] if anomalies else None
         sas[-1]["risk"] = assess_risk(r, sa["verdicts"], sas[-1]["anomaly"]) if anomalies else sa["risk"]
-        sas[-1]["explanation"] = explain_sa(sas[-1], sas[-1]["anomaly"])
+        sas[-1]["explanation"] = explain_sa(sas[-1], sas[-1]["anomaly"], api_llm=api_llm)
         # DEC-045: known vulnerabilities for the identified software, on every analysis, next to the verdicts
         from ..intel.lookup import known_vulnerabilities
-        sas[-1]["known_vulnerabilities"] = known_vulnerabilities(r.findings)
-    return {"ok": True, "filename": source, "n_sas": len(sas), "sas": sas}
+        sas[-1]["known_vulnerabilities"] = sa.get("known_vulnerabilities") or known_vulnerabilities(r.findings)
+    payload = {"ok": True, "filename": source, "n_sas": len(sas), "sas": sas}
+    if "full" in a:
+        payload["full"] = bool(a["full"])
+    if "profiles" in a:
+        payload["profiles"] = list(a["profiles"])
+    if "crosstier" in a:
+        payload["crosstier"] = a["crosstier"]
+    if "reconcile" in a:
+        payload["reconcile"] = a["reconcile"]
+    if "reconciles" in a:
+        payload["reconciles"] = a["reconciles"]
+    return payload
 
 
 def _sniff(head: bytes) -> str | None:
@@ -359,7 +371,7 @@ class _Handler(BaseHTTPRequestHandler):
         if self._refuse_foreign():
             return
         path = urlparse(self.path).path
-        if public_demo() and path in ("/api/remediate/targets", "/api/live", "/api/sites", "/api/history"):
+        if public_demo() and path in ("/api/remediate/targets", "/api/live", "/api/sites", "/api/history", "/api/intel"):
             self._json(403, {"ok": False, "error": DEMO_REFUSAL})
             return
         if path == "/health":
@@ -398,12 +410,16 @@ class _Handler(BaseHTTPRequestHandler):
             # T-130 part 2: known vulnerabilities for a fingerprinted implementation, only when the dashboard asks
             # (a button, never automatic). Online unless TUNNELSCOPE_NETWORK=off (on by default, DEC-045); then the cache/bundle.
             from ..intel.lookup import lookup
-            from ..intel.sources import PRODUCTS
-            impl = (parse_qs(urlparse(self.path).query).get("implementation") or [""])[0]
-            if impl not in PRODUCTS:
-                self._json(400, {"ok": False, "error": f"unknown implementation; one of {sorted(PRODUCTS)}"})
+            from ..intel.sources import EXTRA_PRODUCTS, PRODUCTS, product_meta
+            q = parse_qs(urlparse(self.path).query)
+            impl = (q.get("implementation") or [""])[0]
+            ver = (q.get("version") or [None])[0]
+            ver = ver.strip() if isinstance(ver, str) and ver.strip() else None
+            if not product_meta(impl):
+                allowed = sorted((*PRODUCTS, *EXTRA_PRODUCTS))
+                self._json(400, {"ok": False, "error": f"unknown implementation; one of {allowed}"})
             else:
-                self._json(200, {"ok": True, **lookup(impl)})
+                self._json(200, {"ok": True, **lookup(impl, version=ver)})
         elif path == "/api/remediate/targets":
             from ..remediate.execute import gateway_list, lab_targets
             self._json(200, {"ok": True, "targets": lab_targets(), "recommended": "sih26-alice-pq",
@@ -660,6 +676,7 @@ class _Handler(BaseHTTPRequestHandler):
         level = (q.get("level") or ["both"])[0]
         theme = (q.get("theme") or ["editorial"])[0]
         name = os.path.basename((q.get("name") or ["tunnelscope-report.pcap"])[0]) or "tunnelscope-report.pcap"
+        full_flag = ((q.get("full") or ["0"])[0]).strip().lower() in ("1", "true", "yes", "on")
         if level not in VALID_LEVELS:
             self._json(400, {"ok": False, "error": f"invalid level {level!r}"})
             return
@@ -712,7 +729,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             try:
                 with _temp_pcap(data) as tmp_path:
-                    a = analyze(tmp_path)
+                    a = analyze(tmp_path, full=True) if full_flag else analyze(tmp_path)
                     pdf_bytes = render_pdf_from_analysis(a, level=level, theme=theme, source=name)
             except InputError as e:
                 sys.stderr.write(f"[tunnelscope serve] pdf error on {name}: {type(e).__name__}: {e}\n")
@@ -728,7 +745,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return
 
         stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(disp_name).stem).strip("-") or "tunnelscope"
-        out_name = f"{stem}-tunnelscope.pdf"
+        suffix = {"exec": "-non-technical", "tech": "-technical"}.get(level, "")
+        out_name = f"{stem}-tunnelscope{suffix}.pdf"
         self._bytes(200, pdf_bytes, "application/pdf", {
             "Content-Disposition": f'attachment; filename="{out_name}"',
             "Cache-Control": "no-store",
@@ -757,14 +775,16 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(404, {"ok": False, "error": "not found"})
             return
 
-        name = os.path.basename((parse_qs(url.query).get("name") or ["upload.pcap"])[0]) or "upload.pcap"
+        q = parse_qs(url.query)
+        name = os.path.basename((q.get("name") or ["upload.pcap"])[0]) or "upload.pcap"
+        full_flag = ((q.get("full") or ["0"])[0]).strip().lower() in ("1", "true", "yes", "on")
         data = self._read_pcap_body(name)
         if data is None:
             return
         try:
             with _temp_pcap(data) as tmp_path:
                 t0 = time.monotonic()
-                a = analyze(tmp_path)
+                a = analyze(tmp_path, full=True) if full_flag else analyze(tmp_path)
                 print(f"[tunnelscope serve] analysed {name}: {len(data)} bytes, {len(a['sas'])} SA(s), "
                       f"{time.monotonic() - t0:.2f}s", file=sys.stderr, flush=True)
                 anomalies = None
@@ -772,7 +792,8 @@ class _Handler(BaseHTTPRequestHandler):
                     with _HISTORY_LOCK:
                         anomalies = observe(History(HISTORY_DIR), a["sas"], name)
                 if url.path == "/api/analyze":
-                    payload = analysis_json(a, name, anomalies)
+                    use_api = True if (full_flag and not public_demo() and cloud_model_available()) else None
+                    payload = analysis_json(a, name, anomalies, api_llm=use_api)
                 else:
                     payload = {"ok": True, "filename": name, "n_sas": len(a["sas"]),
                                "html": render_sas_html(a)}
