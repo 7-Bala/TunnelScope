@@ -21,15 +21,43 @@ CAP = ROOT / "testbed" / "captures"
 
 
 def test_psk_responder_and_fortigate_vid_fingerprinted():
-    s01 = next(r for r in build_records(str(CAP / "exp47" / "S01.pcap")) if getattr(r, "_ike", []))
-    impl_s01 = s01.findings["implementation"]
-    assert impl_s01.status.value == "INFERRED"
-    assert impl_s01.value["responder"] == "strongSwan"
+    from tunnelscope.evidence.extract import extract_implementation
 
-    v01 = next(r for r in build_records(str(CAP / "exp47" / "V01.pcap")) if getattr(r, "_ike", []))
-    impl_v01 = v01.findings["implementation"]
-    assert impl_v01.status.value == "INFERRED"
-    assert impl_v01.value["initiator"] == "FortiGate"
+    # Synthetic checks run on every environment (including CI, where gitignored exp47/ captures are absent)
+    rec_psk = EvidenceRecord(src="10.0.0.1", dst="10.0.0.2", source_pcap="unit-psk.pcap")
+    rec_psk._ike = [
+        {"exchange": 34, "frame": 1, "src": "10.0.0.1", "is_response": False,
+         "notify_types": [16388, 16389], "vendor_ids": [], "transform_types": [1]},
+        {"exchange": 34, "frame": 2, "src": "10.0.0.2", "is_response": True,
+         "notify_types": [16388, 16389, 16430, 16418], "vendor_ids": [], "transform_types": [1]},
+    ]
+    extract_implementation(rec_psk)
+    assert rec_psk.findings["implementation"].status.value == "INFERRED"
+    assert rec_psk.findings["implementation"].value["responder"] == "strongSwan"
+
+    rec_fg = EvidenceRecord(src="10.0.0.1", dst="10.0.0.2", source_pcap="unit-fg.pcap")
+    rec_fg._ike = [
+        {"exchange": 2, "frame": 1, "src": "10.0.0.1", "is_response": False,
+         "notify_types": [], "vendor_ids": ["FortiGate 7.0"], "transform_types": []},
+    ]
+    extract_implementation(rec_fg)
+    assert rec_fg.findings["implementation"].status.value == "INFERRED"
+    assert rec_fg.findings["implementation"].value["initiator"] == "FortiGate"
+
+    # Real local exp47/ captures (gitignored per T-174) are also verified whenever present
+    s01_path = CAP / "exp47" / "S01.pcap"
+    if s01_path.is_file():
+        s01 = next(r for r in build_records(str(s01_path)) if getattr(r, "_ike", []))
+        impl_s01 = s01.findings["implementation"]
+        assert impl_s01.status.value == "INFERRED"
+        assert impl_s01.value["responder"] == "strongSwan"
+
+    v01_path = CAP / "exp47" / "V01.pcap"
+    if v01_path.is_file():
+        v01 = next(r for r in build_records(str(v01_path)) if getattr(r, "_ike", []))
+        impl_v01 = v01.findings["implementation"]
+        assert impl_v01.status.value == "INFERRED"
+        assert impl_v01.value["initiator"] == "FortiGate"
 
 
 def test_ikev1_weak_crypto_rules_fire_in_rfc9395_and_full():
