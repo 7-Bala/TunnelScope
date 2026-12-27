@@ -20,7 +20,7 @@ test("a real gateway is fixed through the UI after the terms and the per-change 
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()))
   await page.goto("/")
   await page.locator("input[type=file]").setInputFiles(CAPTURE)
-  await page.locator("[data-state][aria-expanded]").first().click()
+  await page.locator('[data-slot="collapsible-trigger"][aria-expanded]').first().click()
   await page.getByRole("tab", { name: /Verdicts/ }).click()
   await page.getByRole("button", { name: `Propose fix for ${RULE}` }).click()
   await page.getByRole("button", { name: `Approve remediation plan for ${RULE}` }).click()

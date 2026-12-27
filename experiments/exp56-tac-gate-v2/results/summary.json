@@ -1,0 +1,71 @@
+{
+  "counts": {
+    "total_rows": 48,
+    "singles_scored": 29,
+    "mix_sw_scored": 6,
+    "mix_sim_scored": 6,
+    "shaped_total": 4
+  },
+  "ungated_single_acc": 0.8621,
+  "dec066": {
+    "single_answered": 9,
+    "single_cov": 0.3103,
+    "single_acc": 1.0,
+    "mixed_leaked": 6,
+    "mixed_total": 12
+  },
+  "tac_gate_v2": {
+    "single_count": 10,
+    "single_cov": 0.3448,
+    "single_acc": 1.0,
+    "bounded_set_count": 2,
+    "bounded_set_hit": 1.0,
+    "combined_cov": 0.4138,
+    "mixed_leaked_single": 5,
+    "mixed_leaked_any": 5,
+    "mixed_total": 12
+  },
+  "P56_1_jsd_mix": {
+    "auc_rf_mix_sw": 0.8822,
+    "auc_jsd_mix_sw": 0.9368,
+    "mix_sw_blocked_by_jsd": 3,
+    "mix_sw_total": 6,
+    "single_blocked_by_jsd": 0
+  },
+  "P56_4_shaped": {
+    "shaped_ip_tfs_hits": 3,
+    "shaped_total": 4,
+    "single_shaped_fps": 0,
+    "rows": [
+      {
+        "tag": "exp56-K-aes256gcm-k30-iptfs.sim700",
+        "shaped": false,
+        "tac_stage": "ood_shape",
+        "reason": ""
+      },
+      {
+        "tag": "exp56-K-tfc1400-k30-bulk.socat_tls",
+        "shaped": true,
+        "tac_stage": "ip_tfs",
+        "reason": "all packets >= 1456 B (size CV 0.014): TFC/MTU padding hides size channel"
+      },
+      {
+        "tag": "exp56-K-tfc1400-k30-interactive.sshdc",
+        "shaped": true,
+        "tac_stage": "ip_tfs",
+        "reason": "all packets >= 1456 B (size CV 0.005): TFC/MTU padding hides size channel"
+      },
+      {
+        "tag": "exp56-K-tfc1500-k30-web.h1_tls_assets",
+        "shaped": true,
+        "tac_stage": "ip_tfs",
+        "reason": "all packets >= 1500 B (size CV 0.000): TFC/MTU padding hides size channel"
+      }
+    ]
+  },
+  "P56_5_ood": {
+    "mean_ood38_singles": 0.0383,
+    "mean_ood46_singles": 0.0306,
+    "rate_invariance_max_abs_diff": 0.0
+  }
+}

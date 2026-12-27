@@ -420,3 +420,66 @@ def test_pdf_long_sa_headers_clamped_chips_multipage_rows_and_cached_shadings():
     fleet_streams = _extract_pdf_streams(fleet_bytes)
     assert len(fleet_streams) >= 12
     assert fleet_bytes.count(b"/ShadingType ") <= 16
+
+
+def test_pdf_audience_levels_are_distinct_and_use_explain_output():
+    exec_text = _pdf_text(_extract_pdf_streams(render_pdf(str(CAP_DG), level="exec", theme="editorial")))
+    tech_text = _pdf_text(_extract_pdf_streams(render_pdf(str(CAP_DG), level="tech", theme="editorial")))
+    both_text = _pdf_text(_extract_pdf_streams(render_pdf(str(CAP_DG), level="both", theme="editorial")))
+
+    # Non-technical brief: plain-English summary/issues + regulatory summary, no wire/SPI/evidence/threat tables
+    assert "Executive Cryptographic Posture Brief" in exec_text
+    assert "EXECUTIVE BRIEF" in exec_text
+    assert "KEY ISSUES" in exec_text
+    assert "What was found:" in exec_text
+    assert "DST-PQ-DOWNGRADE" in exec_text
+    assert "INDIAN REGULATORY SUMMARY (CONTEXT ONLY)" in exec_text
+    assert "IKE SPI" not in exec_text
+    assert "EVIDENCE TRAIL" not in exec_text
+    assert "RULE VERDICTS" not in exec_text
+    assert "LIK / IMP" not in exec_text
+
+    # Technical assessment: wire details, threats, verdicts, evidence trail, no executive brief prose
+    assert "Technical Wire & Evidence Assessment" in tech_text
+    assert "IKE SPI" in tech_text
+    assert "EVIDENCE TRAIL" in tech_text
+    assert "RULE VERDICTS" in tech_text
+    assert "LIK / IMP" in tech_text
+    assert "INDIAN REGULATORY CONTEXT (EVIDENCE ONLY)" in tech_text
+    assert "EXECUTIVE BRIEF" not in tech_text
+    assert "ANALYST BRIEF" not in tech_text
+
+    # Combined dossier: includes plain-English brief, divider, and full technical sections
+    assert "Security Assessment & Posture Dossier" in both_text
+    assert "ANALYST BRIEF" in both_text
+    assert "TECHNICAL ASSESSMENT" in both_text
+    assert "IKE SPI" in both_text
+    assert "EVIDENCE TRAIL" in both_text
+    assert "RULE VERDICTS" in both_text
+    assert "LIK / IMP" in both_text
+
+
+def test_server_report_pdf_level_filenames():
+    srv = S.make_server(0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = srv.server_address[1]
+        analyzed = S.analysis_json(analyze(str(CAP_DG)), "pq-downgrade.pcap")
+        body = json.dumps(analyzed).encode("utf-8")
+        hdrs_in = {"Content-Type": "application/json"}
+
+        for level, expected_name in (
+            ("exec", "pq-downgrade-tunnelscope-non-technical.pdf"),
+            ("tech", "pq-downgrade-tunnelscope-technical.pdf"),
+            ("both", "pq-downgrade-tunnelscope.pdf"),
+        ):
+            st, hdrs, raw = _http(
+                port, "POST", f"/api/report/pdf?name=pq-downgrade.pcap&level={level}&theme=editorial",
+                body=body, headers=hdrs_in,
+            )
+            assert st == 200
+            assert hdrs.get("Content-Type") == "application/pdf"
+            assert f'filename="{expected_name}"' in hdrs.get("Content-Disposition", "")
+            _extract_pdf_streams(raw)
+    finally:
+        srv.shutdown()

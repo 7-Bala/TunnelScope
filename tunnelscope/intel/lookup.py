@@ -214,21 +214,28 @@ def lookup(implementation: str, timeout: float | None = None) -> dict:
 def bundle(out_dir: str) -> dict:
     """Fill a directory with everything lookup() needs, for an air-gapped install (copy it and set
     TUNNELSCOPE_INTEL_DIR). Also stores the full ATT&CK and CAPEC catalogues."""
+    prev = os.environ.get("TUNNELSCOPE_INTEL_DIR")
     os.environ["TUNNELSCOPE_INTEL_DIR"] = out_dir
-    report = {}
-    for impl in PRODUCTS:
-        r = lookup(impl)
-        report[impl] = {s: v["status"] for s, v in r["sources"].items()} | {"cves": r["counts"]["total"]}
-    for sid in ("mitre_attack", "mitre_capec"):
-        _, st, _, why = _cached(sid, lambda s=sid: net.http_json(SOURCES[s]["api"], timeout=300))
-        report[sid] = st if not why else f"{st}: {why}"
-    manifest = {"created_at": time.time(), "sources": {k: {x: v[x] for x in ("name", "owner", "licence",
-                "licence_verified", "redistributable", "attribution")} for k, v in SOURCES.items()},
-                "report": report,
-                "warning": "Sources with redistributable=false may be used on the machine that fetched them; check "
-                           "their terms before giving this bundle to anyone else."}
-    _atomic_write_text(Path(out_dir, "MANIFEST.json"), json.dumps(manifest, indent=1))
-    return manifest
+    try:
+        report = {}
+        for impl in PRODUCTS:
+            r = lookup(impl)
+            report[impl] = {s: v["status"] for s, v in r["sources"].items()} | {"cves": r["counts"]["total"]}
+        for sid in ("mitre_attack", "mitre_capec"):
+            _, st, _, why = _cached(sid, lambda s=sid: net.http_json(SOURCES[s]["api"], timeout=300))
+            report[sid] = st if not why else f"{st}: {why}"
+        manifest = {"created_at": time.time(), "sources": {k: {x: v[x] for x in ("name", "owner", "licence",
+                    "licence_verified", "redistributable", "attribution")} for k, v in SOURCES.items()},
+                    "report": report,
+                    "warning": "Sources with redistributable=false may be used on the machine that fetched them; check "
+                               "their terms before giving this bundle to anyone else."}
+        _atomic_write_text(Path(out_dir, "MANIFEST.json"), json.dumps(manifest, indent=1))
+        return manifest
+    finally:
+        if prev is None:
+            os.environ.pop("TUNNELSCOPE_INTEL_DIR", None)
+        else:
+            os.environ["TUNNELSCOPE_INTEL_DIR"] = prev
 
 
 # ------------------------------------------------------------------ DEC-045: on every analysis

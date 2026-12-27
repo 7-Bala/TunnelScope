@@ -1,0 +1,22 @@
+e55t: #32, ESTABLISHED, IKEv2, bcc3d5a7c04bebb7_i* a140aadea09365d1_r
+  local  'a-e55t' @ 10.10.1.20[4500]
+  remote 'b-e55t' @ 10.10.2.20[4500]
+  AES_CBC-256/HMAC_SHA2_384_192/PRF_HMAC_SHA2_384/MODP_3072
+  established 0s ago, rekeying in 14141s
+  e55t: #32, reqid 2, INSTALLED, TUNNEL, ESP:AES_GCM_16-256
+    installed 0s ago, expires in 7200s
+    in  c421a190,      0 bytes,     0 packets
+    out c9e56cdf,      0 bytes,     0 packets
+    local  10.10.1.0/24
+    remote 10.10.2.0/24
+t-tun: #26, ESTABLISHED, IKEv2, 91ac20397c6ab3b5_i* ee601f7a0126e5c9_r
+  local  'a-t-tun' @ 10.10.1.210[4500]
+  remote 'b-t-tun' @ 10.10.2.210[4500]
+  AES_CBC-256/HMAC_SHA2_256_128/PRF_HMAC_SHA2_256/MODP_2048
+  established 1624s ago, rekeying in 11626s
+  t-tun: #26, reqid 1, INSTALLED, TUNNEL, ESP:AES_GCM_16-256
+    installed 1624s ago, expires in 5576s
+    in  cbb08757,      0 bytes,     0 packets
+    out c602eb12,      0 bytes,     0 packets
+    local  10.10.1.210/32
+    remote 10.10.2.210/32

@@ -52,7 +52,7 @@ test("a real gateway needs accepted terms, then the exact per-change sentence", 
   const seen = await mock(page)
   await page.goto("/")
   await page.locator("input[type=file]").setInputFiles(CAPTURE)
-  await page.locator("[data-state][aria-expanded]").first().click()
+  await page.locator('[data-slot="collapsible-trigger"][aria-expanded]').first().click()
   await page.getByRole("tab", { name: /Verdicts/ }).click()
   await page.getByRole("button", { name: `Propose fix for ${RULE}` }).click()
   await page.getByRole("button", { name: `Approve remediation plan for ${RULE}` }).click()

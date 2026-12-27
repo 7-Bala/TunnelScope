@@ -1,0 +1,29 @@
+# EXP-55 Lab J (strictly unseen final test set for TAC-Gate).
+# Two hosts behind the PQ gateways; gateways send no ICMP redirects.
+#   docker compose -f docker-compose.yml -f docker-compose.exp55.yml up -d router alice-pq bob-pq labj-a labj-b
+services:
+  alice-pq:
+    sysctls: { net.ipv4.ip_forward: 1, net.ipv4.conf.all.rp_filter: 0, net.ipv4.conf.default.rp_filter: 0,
+               net.ipv4.conf.all.send_redirects: 0, net.ipv4.conf.default.send_redirects: 0 }
+  bob-pq:
+    sysctls: { net.ipv4.ip_forward: 1, net.ipv4.conf.all.rp_filter: 0, net.ipv4.conf.default.rp_filter: 0,
+               net.ipv4.conf.all.send_redirects: 0, net.ipv4.conf.default.send_redirects: 0 }
+  labj-a:
+    build: { context: ./images/labj }
+    image: sih26-labj
+    container_name: sih26-labj-a
+    hostname: labj-a
+    cap_add: [NET_ADMIN, NET_RAW]
+    networks:
+      net-a: { ipv4_address: 10.10.1.55 }
+    environment: { ROUTE_CIDR: 10.10.2.0/24, ROUTE_GW: 10.10.1.20 }
+    depends_on: [alice-pq]
+  labj-b:
+    image: sih26-labj
+    container_name: sih26-labj-b
+    hostname: labj-b
+    cap_add: [NET_ADMIN, NET_RAW]
+    networks:
+      net-b: { ipv4_address: 10.10.2.55 }
+    environment: { ROUTE_CIDR: 10.10.1.0/24, ROUTE_GW: 10.10.2.20 }
+    depends_on: [bob-pq, labj-a]
