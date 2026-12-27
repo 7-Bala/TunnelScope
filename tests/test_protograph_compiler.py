@@ -261,3 +261,31 @@ def test_dynamic_registry_sbom_vex_and_t1_t2_fusion(tmp_path, monkeypatch):
         "CVE-2099-10002": "NOT_AFFECTED_VEX",
         "CVE-2099-10003": "NOT_AFFECTED_VERSION",
     }
+
+
+def test_backtest_fixes_ikev1_invalid_ke_retry_and_terse_nvd():
+    # 1. IKEv1 captures are marked unchecked rather than falsely flagged as invalid IKEv2
+    for rel in ("testbed/captures/cloud/c-v1.pcap", "testbed/captures/exp40/e40-m-aes256-sha256-g14.pcap"):
+        ike = [p for r in build_records(str(ROOT / rel)) for p in getattr(r, "_ike", [])]
+        res = verify_ike_invariants(ike)
+        assert res["checked"] is False and res.get("protocol") == "IKEv1" and res["violations"] == []
+
+    # 2. RFC 7296 INVALID_KE_PAYLOAD retry on message_id=0 is NOT flagged as conflicting duplicate
+    ike_retry = [p for r in build_records(str(ROOT / "testbed/captures/cloud/a-start.pcap")) for p in getattr(r, "_ike", [])]
+    res_retry = verify_ike_invariants(ike_retry)
+    assert res_retry["checked"] is True and res_retry["violations"] == []
+
+    # 3. Terse NVD phrasing with 'state machine' BEFORE CREATE_CHILD_SA + NBSP compiles cleanly
+    terse = compile_advisory({
+        "id": "CVE-2099-55555",
+        "description": "libcharon mishandles behavioral workflow in the IKEv2 state machine. Because\xa0CREATE_CHILD_SA requests are mishandled, there can be an authentication bypass.",
+    })
+    assert terse["observability_tier"] == "T0_WIRE_INVARIANT"
+    assert "INV-EXCHANGE-ORDER" in terse["linked_invariants"]
+
+    # 4. IKEv1-only advisory is NOT falsely linked to IKEv2 wire invariants
+    v1_adv = compile_advisory({
+        "id": "CVE-2099-55556",
+        "description": "Handling of unprotected IKEv1 INFORMATIONAL messages can result in a crash.",
+    })
+    assert v1_adv["observability_tier"] == "T1_ENDPOINT_LOG" and v1_adv["linked_invariants"] == []

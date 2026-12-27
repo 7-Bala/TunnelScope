@@ -33,7 +33,8 @@ _INVARIANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"\b(?:create_child_sa|informational|ike_intermediate|ike_followup_ke|ike_auth)\b"
             r".{0,90}\b(?:before|unestablish\w*|unauthenticat\w*|instead\s+of|out[\s-]+of[\s-]+order|state[\s-]+machine|workflow|pre[\s-]*auth)\b"
             r"|\b(?:before|prior\s+to|without)\s+(?:ike_auth|authentication|initial\s+exchanges?)\b"
-            r".{0,70}\b(?:create_child_sa|informational|ike_intermediate|child\s+sa|message|exchange)\b",
+            r".{0,70}\b(?:create_child_sa|informational|ike_intermediate|child\s+sa|message|exchange)\b"
+            r"|\b(?:state[\s-]+machine|workflow|unestablish\w*)\b.{0,80}\b(?:create_child_sa|informational|ike_intermediate|ike_followup_ke)\b",
             re.I | re.S,
         ),
     ),
@@ -135,7 +136,7 @@ _CRASH_LOG_RE = re.compile(
 
 def compile_advisory(cve: dict[str, Any]) -> dict[str, Any]:
     """Compile any NVD/EUVD/KEV advisory dict into its observability tier and linked invariants."""
-    desc = str(cve.get("description") or "")
+    desc = re.sub(r"\s+", " ", str(cve.get("description") or "")).strip()
     cid = str(cve.get("id") or "")
     cwes = [str(x).upper() for x in (cve.get("cwes") or ())]
     cwe_tags = {c: _CWE_WIRE_HINTS[c] for c in cwes if c in _CWE_WIRE_HINTS}
@@ -146,10 +147,15 @@ def compile_advisory(cve: dict[str, Any]) -> dict[str, Any]:
             linked.append(inv_id)
 
     non_wire = bool(_NON_WIRE_RE.search(desc))
+    ikev1_only = bool(re.search(r"\bikev1\b", desc, re.I)) and not bool(re.search(r"\bikev2\b", desc, re.I))
     ike_mentioned = bool(re.search(r"\b(?:ike|ikev1|ikev2|isakmp|ipsec|charon|pluto|iked)\b", desc, re.I))
-    if linked and not non_wire:
+    if linked and not non_wire and not ikev1_only:
         tier = "T0_WIRE_INVARIANT"
         basis = "description references a pre-auth/plaintext protocol invariant checked by ProtoGraph"
+    elif ikev1_only and not non_wire:
+        linked = []
+        tier = "T1_ENDPOINT_LOG"
+        basis = "IKEv1-only advisory; current ProtoGraph verifies IKEv2 invariants only (correlate daemon logs or version)"
     elif (_T0_NEGOTIATED_RE.search(desc) or (ike_mentioned and any(c in ("CWE-326", "CWE-327") for c in cwes))) and not non_wire:
         tier = "T0_NEGOTIATED"
         basis = "description/CWE references negotiated cryptographic algorithms or modes visible in IKE/SA setup"

@@ -23,6 +23,8 @@ EX_INFO = 37
 EX_INTERMEDIATE = 43
 EX_FOLLOWUP_KE = 44
 KNOWN_EXCHANGES = {EX_INIT, EX_AUTH, EX_CREATE_CHILD, EX_INFO, EX_INTERMEDIATE, EX_FOLLOWUP_KE}
+IKEV1_EXCHANGES = {2, 4, 5, 32}  # Main/Aggressive/Informational/Quick Mode (RFC 2409)
+INIT_RETRY_NOTIFIES = {17, 16390}  # INVALID_KE_PAYLOAD, COOKIE (RFC 7296 §2.6)
 
 # IANA IKEv2 payload type constants (RFC 7296 §3.2, RFC 7383 §2.5)
 PL_SA = 33
@@ -187,6 +189,17 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]], *, max_frags_per_msg: 
         }
 
     ordered = sorted(ike_pkts, key=lambda p: (p.get("frame") or 0, p.get("t") or 0.0))
+    exs = {p.get("exchange") for p in ordered if isinstance(p.get("exchange"), int)}
+    if exs and exs <= IKEV1_EXCHANGES:
+        return {
+            "checked": False,
+            "protocol": "IKEv1",
+            "packets_checked": len(ordered),
+            "violations": [],
+            "violated_invariants": [],
+            "final_state": "IKEV1_UNCHECKED",
+            "note": "IKEv1 exchange types detected; not evaluated by the IKEv2 state-machine verifier.",
+        }
     violations: list[InvariantViolation] = []
 
     state = "INIT"
@@ -374,7 +387,11 @@ def verify_ike_invariants(ike_pkts: list[dict[str, Any]], *, max_frags_per_msg: 
                 init_req_seen = True
             else:
                 init_resp_seen = True
-                if state == "INIT" and not (notifies & INIT_ABORT_NOTIFIES):
+                if notifies & INIT_RETRY_NOTIFIES:
+                    # RFC 7296 §2.6: COOKIE / INVALID_KE_PAYLOAD legally restarts msg_id=0 negotiation
+                    seen_reqs.pop((True, 0), None)
+                    seen_resps.pop((False, 0), None)
+                elif state == "INIT" and not (notifies & INIT_ABORT_NOTIFIES):
                     state = "INIT_DONE"
             if pls and not (is_resp and (notifies & INIT_ABORT_NOTIFIES)):
                 missing = [name for num, name in INIT_SINGLETON_PAYLOADS if num not in pl_set]
